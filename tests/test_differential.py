@@ -1,0 +1,550 @@
+"""Every case builds the same pipeline on polarspark and real PySpark and
+compares results. Without a JVM the polars side still executes (smoke); CI
+runs the full comparison."""
+
+ORDERS = [
+    (1, "alice", "widget", 3, 2.50),
+    (2, "bob", "widget", 1, 2.50),
+    (3, "alice", "gadget", 2, 10.00),
+    (4, "carol", "gadget", None, 10.00),
+    (5, "bob", "gizmo", 5, 0.99),
+    (6, "dave", "widget", 0, None),
+]
+ORDERS_SCHEMA = "order_id INT, customer STRING, product STRING, qty INT, price DOUBLE"
+
+
+def _orders(spark):
+    return spark.createDataFrame(ORDERS, ORDERS_SCHEMA)
+
+
+# --- projection & arithmetic ---------------------------------------------------
+
+def test_select_arithmetic(check):
+    check(lambda s, F, W: _orders(s).select(
+        "order_id",
+        (F.col("qty") * F.col("price")).alias("revenue"),
+        (F.col("qty") + 1).alias("q1"),
+        (F.col("qty") - F.lit(2)).alias("q2"),
+        (-F.col("qty")).alias("neg"),
+    ))
+
+
+def test_division_by_zero_is_null(check):
+    check(lambda s, F, W: _orders(s).select(
+        "order_id",
+        (F.col("price") / F.col("qty")).alias("unit"),
+        (F.col("qty") % 2).alias("m2"),
+        (F.col("qty") % F.lit(0)).alias("mz"),
+    ))
+
+
+def test_division_returns_double(check):
+    check(lambda s, F, W: _orders(s).select(
+        (F.col("order_id") / 2).alias("half"),
+    ))
+
+
+def test_when_otherwise(check):
+    check(lambda s, F, W: _orders(s).select(
+        "order_id",
+        F.when(F.col("qty") > 2, "bulk")
+         .when(F.col("qty") == 2, "pair")
+         .otherwise("single").alias("size"),
+        F.when(F.col("qty") > 100, "huge").alias("no_otherwise"),
+    ))
+
+
+def test_cast(check):
+    check(lambda s, F, W: _orders(s).select(
+        F.col("qty").cast("double").alias("qd"),
+        F.col("price").cast("int").alias("pi"),
+        F.col("order_id").cast("string").alias("os"),
+        F.col("customer").cast("int").alias("bad_cast"),  # -> NULL both engines
+    ))
+
+
+def test_comparison_and_boolean(check):
+    check(lambda s, F, W: _orders(s).select(
+        "order_id",
+        (F.col("qty") > 2).alias("gt"),
+        (F.col("qty") <= 2).alias("le"),
+        ((F.col("qty") > 1) & (F.col("price") > 1)).alias("both"),
+        ((F.col("qty") > 1) | (F.col("price") > 1)).alias("either"),
+        (~(F.col("qty") > 1)).alias("neg"),
+        F.col("qty").eqNullSafe(F.lit(None)).alias("ns"),
+    ))
+
+
+def test_null_predicates(check):
+    check(lambda s, F, W: _orders(s).select(
+        "order_id",
+        F.col("qty").isNull().alias("qn"),
+        F.col("qty").isNotNull().alias("qnn"),
+        F.coalesce(F.col("qty"), F.lit(-1)).alias("co"),
+        F.nvl(F.col("price"), F.lit(0.0)).alias("nv"),
+        # F.nullif omitted: pyspark 3.5's own nullif throws "Invalid call to
+        # dataType on unresolved object" here; covered by unit tests instead
+    ))
+
+
+def test_isin_between(check):
+    check(lambda s, F, W: _orders(s).select(
+        "order_id",
+        F.col("customer").isin("alice", "bob").alias("ab"),
+        F.col("qty").between(1, 3).alias("btw"),
+    ))
+
+
+# --- filter / distinct / limit ----------------------------------------------------
+
+def test_filter(check):
+    check(lambda s, F, W: _orders(s).filter(F.col("qty") > 1).select("order_id"))
+
+
+def test_filter_nulls_dropped(check):
+    # Spark filter drops NULL predicate rows
+    check(lambda s, F, W: _orders(s).filter(F.col("qty") < 100).select("order_id"))
+
+
+def test_distinct(check):
+    check(lambda s, F, W: _orders(s).select("customer").distinct())
+
+
+def test_drop_duplicates_subset(check):
+    check(lambda s, F, W: _orders(s)
+          .dropDuplicates(["customer"]).select("customer"))
+
+
+def test_limit_orderby(check):
+    check(lambda s, F, W: _orders(s).orderBy("order_id").limit(3).select("order_id"),
+          ordered=True)
+
+
+# --- sorting -------------------------------------------------------------------------
+
+def test_orderby_nulls(check):
+    check(lambda s, F, W: _orders(s).orderBy("qty").select("order_id", "qty"),
+          ordered=True)
+
+
+def test_orderby_desc(check):
+    check(lambda s, F, W: _orders(s)
+          .orderBy(F.col("qty").desc(), F.col("order_id"))
+          .select("order_id", "qty"), ordered=True)
+
+
+def test_orderby_ascending_flag(check):
+    check(lambda s, F, W: _orders(s)
+          .orderBy(["qty", "order_id"], ascending=[False, True])
+          .select("order_id"), ordered=True)
+
+
+# --- groupBy / agg ----------------------------------------------------------------------
+
+def test_groupby_aggregates(check):
+    check(lambda s, F, W: _orders(s).groupBy("customer").agg(
+        F.sum("qty").alias("sq"),
+        F.avg("price").alias("ap"),
+        F.min("qty").alias("mn"),
+        F.max("qty").alias("mx"),
+        F.count("qty").alias("cq"),
+        F.count("*").alias("cs"),
+    ))
+
+
+def test_sum_all_null_group_is_null(check):
+    check(lambda s, F, W: _orders(s)
+          .filter(F.col("customer") == "carol")
+          .groupBy("customer").agg(F.sum("qty").alias("s")))
+
+
+def test_count_distinct(check):
+    check(lambda s, F, W: _orders(s).groupBy("customer").agg(
+        F.countDistinct("product").alias("cd"),
+    ))
+
+
+def test_global_agg(check):
+    check(lambda s, F, W: _orders(s).agg(
+        F.sum("qty").alias("s"), F.max("price").alias("m")))
+
+
+def test_stddev_variance(check):
+    check(lambda s, F, W: _orders(s).agg(
+        F.stddev("price").alias("sd"),
+        F.stddev_pop("price").alias("sdp"),
+        F.variance("price").alias("v"),
+        F.var_pop("price").alias("vp"),
+    ))
+
+
+def test_collect_list_sorted(check):
+    check(lambda s, F, W: _orders(s)
+          .orderBy("order_id")
+          .groupBy("customer").agg(F.collect_list("product").alias("ps")))
+
+
+def test_first_last_ignorenulls(check):
+    check(lambda s, F, W: _orders(s).orderBy("order_id").groupBy("customer").agg(
+        F.first("qty").alias("f"),
+        F.first("qty", ignorenulls=True).alias("fn"),
+    ))
+
+
+def test_groupby_count(check):
+    check(lambda s, F, W: _orders(s).groupBy("product").count())
+
+
+def test_agg_dict(check):
+    check(lambda s, F, W: _orders(s).groupBy("customer").agg({"qty": "sum"}))
+
+
+# --- joins ----------------------------------------------------------------------------------
+
+CATS = [("widget", "toys"), ("gadget", "tools"), ("doohickey", "misc")]
+
+
+def _cats(spark):
+    return spark.createDataFrame(CATS, "product STRING, category STRING")
+
+
+def test_join_inner(check):
+    check(lambda s, F, W: _orders(s).join(_cats(s), on="product", how="inner")
+          .select("order_id", "category"))
+
+
+def test_join_left(check):
+    check(lambda s, F, W: _orders(s).join(_cats(s), on="product", how="left")
+          .select("order_id", "category"))
+
+
+def test_join_outer(check):
+    check(lambda s, F, W: _orders(s).join(_cats(s), on="product", how="outer")
+          .select("product", "order_id", "category"))
+
+
+def test_join_semi_anti(check):
+    check(lambda s, F, W: _orders(s).join(_cats(s), on="product", how="left_semi")
+          .select("order_id"))
+    check(lambda s, F, W: _orders(s).join(_cats(s), on="product", how="left_anti")
+          .select("order_id"))
+
+
+def test_cross_join(check):
+    check(lambda s, F, W: _orders(s).select("order_id").crossJoin(
+        _cats(s).select("category")))
+
+
+# --- set ops ------------------------------------------------------------------------------------
+
+def test_union(check):
+    check(lambda s, F, W: _orders(s).select("order_id").union(
+        _orders(s).select("order_id")))
+
+
+def test_union_by_name(check):
+    check(lambda s, F, W: _orders(s).select("order_id", "customer").unionByName(
+        _orders(s).select("customer", "order_id")))
+
+
+def test_subtract_intersect(check):
+    check(lambda s, F, W: _orders(s).select("customer").subtract(
+        s.createDataFrame([("alice",)], "customer STRING")))
+    check(lambda s, F, W: _orders(s).select("customer").intersect(
+        s.createDataFrame([("alice",), ("zed",)], "customer STRING")))
+
+
+# --- strings ---------------------------------------------------------------------------------------
+
+def test_string_functions(check):
+    check(lambda s, F, W: _orders(s).select(
+        F.upper("customer").alias("u"),
+        F.lower(F.col("product")).alias("l"),
+        F.length("customer").alias("len"),
+        F.concat(F.col("customer"), F.lit("-"), F.col("product")).alias("c"),
+        F.concat_ws("_", "customer", "product").alias("cw"),
+        F.substring("customer", 2, 3).alias("sub"),
+        F.instr(F.col("customer"), "li").alias("i"),
+        F.initcap("customer").alias("ic"),
+        F.reverse(F.col("customer")).alias("rev"),
+        F.lpad("customer", 8, "*").alias("lp"),
+        F.rpad("customer", 3, "x").alias("rp"),
+        F.repeat(F.col("product"), 2).alias("rep"),
+        F.trim(F.lit("  x  ")).alias("t"),
+    ))
+
+
+def test_regex(check):
+    check(lambda s, F, W: _orders(s).select(
+        F.regexp_replace("customer", "[aeiou]", "#").alias("rr"),
+        F.regexp_extract("customer", "([a-z])([a-z]*)", 1).alias("re1"),
+        F.regexp_extract("customer", "(xyz)", 1).alias("re_none"),
+        F.col("customer").rlike("^[ab]").alias("rl"),
+        F.col("customer").like("a%").alias("lk"),
+        F.split(F.col("customer"), "l").alias("sp"),
+    ))
+
+
+def test_string_predicates(check):
+    check(lambda s, F, W: _orders(s).select(
+        F.col("customer").startswith("a").alias("sw"),
+        F.col("customer").endswith("e").alias("ew"),
+        F.col("customer").contains("li").alias("ct"),
+    ))
+
+
+# --- math -----------------------------------------------------------------------------------------------
+
+def test_math_functions(check):
+    check(lambda s, F, W: _orders(s).select(
+        F.abs(F.col("qty") - 3).alias("a"),
+        F.sqrt("price").alias("sq"),
+        F.exp(F.lit(1.0)).alias("e"),
+        F.log(F.col("price")).alias("lg"),
+        F.log10("price").alias("l10"),
+        F.pow("qty", F.lit(2)).alias("p"),
+        F.ceil("price").alias("ce"),
+        F.floor("price").alias("fl"),
+        F.round(F.col("price"), 1).alias("r1"),
+        F.round(F.lit(2.5)).alias("r_half"),      # HALF_UP: 3
+        F.round(F.lit(3.5)).alias("r_half2"),     # HALF_UP: 4 (banker's would say 4 too; 2.5 is the tell)
+        F.signum(F.col("qty") - 3).alias("sg"),
+        F.greatest("qty", "order_id").alias("g"),
+        F.least("qty", "order_id").alias("l"),
+    ))
+
+
+# --- window functions ----------------------------------------------------------------------------------------
+
+def test_window_ranking(check):
+    def build(s, F, W):
+        w = W.partitionBy("customer").orderBy(F.col("price").desc(), "order_id")
+        return _orders(s).select(
+            "order_id",
+            F.row_number().over(w).alias("rn"),
+            F.rank().over(w).alias("rk"),
+            F.dense_rank().over(w).alias("dr"),
+            F.percent_rank().over(w).alias("pr"),
+        )
+    check(build)
+
+
+def test_window_rank_ties(check):
+    def build(s, F, W):
+        w = W.orderBy("price")
+        return _orders(s).select(
+            "order_id",
+            F.rank().over(w).alias("rk"),
+            F.dense_rank().over(w).alias("dr"),
+            F.cume_dist().over(w).alias("cd"),
+        )
+    check(build)
+
+
+def test_window_lag_lead(check):
+    def build(s, F, W):
+        w = W.partitionBy("customer").orderBy("order_id")
+        return _orders(s).select(
+            "order_id",
+            F.lag("price", 1).over(w).alias("lg"),
+            F.lead("price", 1).over(w).alias("ld"),
+            F.lag("price", 1, 0.0).over(w).alias("lgd"),
+        )
+    check(build)
+
+
+def test_window_running_agg(check):
+    def build(s, F, W):
+        w = W.partitionBy("customer").orderBy("order_id")
+        return _orders(s).select(
+            "order_id",
+            F.sum("qty").over(w).alias("run_sum"),
+            F.count("qty").over(w).alias("run_cnt"),
+            F.max("price").over(w).alias("run_max"),
+        )
+    check(build)
+
+
+def test_window_range_frame_ties(check):
+    # order by a column with duplicates: RANGE default frame includes peers
+    def build(s, F, W):
+        w = W.orderBy("product")
+        return _orders(s).select(
+            "order_id",
+            F.sum("qty").over(w).alias("range_sum"),
+        )
+    check(build)
+
+
+def test_window_whole_partition(check):
+    def build(s, F, W):
+        w = W.partitionBy("customer")
+        return _orders(s).select(
+            "order_id",
+            F.sum("qty").over(w).alias("part_sum"),
+            F.avg("price").over(w).alias("part_avg"),
+        )
+    check(build)
+
+
+def test_window_rows_frame(check):
+    def build(s, F, W):
+        w = (W.partitionBy("customer").orderBy("order_id")
+             .rowsBetween(W.unboundedPreceding, W.currentRow))
+        return _orders(s).select(
+            "order_id", F.sum("qty").over(w).alias("rs"))
+    check(build)
+
+
+def test_window_sliding(check):
+    def build(s, F, W):
+        w = W.orderBy("order_id").rowsBetween(-1, 0)
+        return _orders(s).select(
+            "order_id", F.sum("price").over(w).alias("s2"))
+    check(build)
+
+
+def test_window_ntile(check):
+    def build(s, F, W):
+        w = W.orderBy("order_id")
+        return _orders(s).select("order_id", F.ntile(4).over(w).alias("nt"))
+    check(build)
+
+
+# --- dates -----------------------------------------------------------------------------------------------------
+
+DATES = [("2024-01-15",), ("2024-02-29",), ("2023-12-31",), (None,)]
+
+
+def test_date_functions(check):
+    def build(s, F, W):
+        df = s.createDataFrame(DATES, "d STRING")
+        dd = F.to_date(F.col("d"))
+        return df.select(
+            dd.alias("dt"),
+            F.year(dd).alias("y"),
+            F.month(dd).alias("m"),
+            F.dayofmonth(dd).alias("dom"),
+            F.dayofweek(dd).alias("dow"),
+            F.dayofyear(dd).alias("doy"),
+            F.quarter(dd).alias("q"),
+            F.date_add(dd, 10).alias("plus10"),
+            F.date_sub(dd, 10).alias("minus10"),
+            F.datediff(F.to_date(F.lit("2024-06-01")), dd).alias("dd"),
+            F.add_months(dd, 2).alias("am"),
+            F.last_day(dd).alias("ld"),
+            F.trunc(dd, "month").alias("tm"),
+            F.date_format(dd, "yyyy/MM/dd").alias("fmt"),
+        )
+    check(build)
+
+
+def test_timestamp_functions(check):
+    def build(s, F, W):
+        df = s.createDataFrame([("2024-03-15 10:30:45",), (None,)], "t STRING")
+        ts = F.to_timestamp(F.col("t"))
+        return df.select(
+            ts.alias("ts"),
+            F.hour(ts).alias("h"),
+            F.minute(ts).alias("mi"),
+            F.second(ts).alias("sc"),
+            F.date_trunc("hour", ts).alias("th"),
+            F.unix_timestamp(F.col("t")).alias("ux"),
+            F.from_unixtime(F.lit(1700000000)).alias("fu"),
+        )
+    check(build)
+
+
+# --- arrays -----------------------------------------------------------------------------------------------------
+
+def test_array_functions(check):
+    def build(s, F, W):
+        df = _orders(s)
+        arr = F.array(F.col("qty"), F.col("order_id"))
+        return df.select(
+            arr.alias("a"),
+            F.size(arr).alias("sz"),
+            F.array_contains(arr, 3).alias("has3"),
+            F.sort_array(arr).alias("sorted"),
+            F.element_at(arr, 1).alias("e1"),
+            F.element_at(arr, -1).alias("em1"),
+            F.array_max(arr).alias("amx"),
+            F.array_join(arr.cast("array<string>"), ",").alias("aj"),
+        )
+    check(build)
+
+
+def test_explode(check):
+    def build(s, F, W):
+        df = s.createDataFrame(
+            [(1, ["a", "b"]), (2, []), (3, None), (4, ["c"])],
+            "id INT, xs ARRAY<STRING>")
+        return df.select("id", F.explode("xs").alias("x"))
+    check(build)
+
+
+def test_explode_outer(check):
+    def build(s, F, W):
+        df = s.createDataFrame(
+            [(1, ["a", "b"]), (2, []), (3, None)],
+            "id INT, xs ARRAY<STRING>")
+        return df.select("id", F.explode_outer("xs").alias("x"))
+    check(build)
+
+
+def test_collect_set(check):
+    def build(s, F, W):
+        return (_orders(s).groupBy("customer")
+                .agg(F.sort_array(F.collect_set("product")).alias("ps")))
+    check(build)
+
+
+# --- structs -------------------------------------------------------------------------------------------------------
+
+def test_struct(check):
+    def build(s, F, W):
+        df = _orders(s)
+        return df.select(
+            F.struct(F.col("customer"), F.col("qty")).alias("st"),
+        ).select(
+            F.col("st").getField("customer").alias("c"),
+            F.col("st")["qty"].alias("q"),
+        )
+    check(build)
+
+
+# --- na functions -----------------------------------------------------------------------------------------------------
+
+def test_fillna(check):
+    check(lambda s, F, W: _orders(s).fillna(0))
+    check(lambda s, F, W: _orders(s).fillna({"qty": -1, "price": -2.0}))
+    check(lambda s, F, W: _orders(s).fillna(0, subset=["qty"]))
+
+
+def test_dropna(check):
+    check(lambda s, F, W: _orders(s).dropna())
+    check(lambda s, F, W: _orders(s).dropna(how="all"))
+    check(lambda s, F, W: _orders(s).dropna(subset=["qty"]))
+    check(lambda s, F, W: _orders(s).dropna(thresh=5))
+
+
+def test_replace(check):
+    check(lambda s, F, W: _orders(s).replace("alice", "ALICE"))
+    check(lambda s, F, W: _orders(s).replace({1: 100, 5: 500}, subset=["qty"]))
+
+
+# --- pivot / misc ---------------------------------------------------------------------------------------------------------
+
+def test_pivot(check):
+    check(lambda s, F, W: _orders(s).groupBy("customer")
+          .pivot("product", ["widget", "gadget"]).agg(F.sum("qty")))
+
+
+def test_with_column_renamed(check):
+    check(lambda s, F, W: _orders(s).withColumnRenamed("qty", "quantity")
+          .withColumnRenamed("missing", "x").select("order_id", "quantity"))
+
+
+def test_drop_columns(check):
+    check(lambda s, F, W: _orders(s).drop("qty", "missing_col").limit(2)
+          .select("order_id", "customer", "product", "price"))
