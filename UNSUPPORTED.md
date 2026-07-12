@@ -50,7 +50,6 @@ These run and return correct results; they just do nothing:
   `rowsBetween(-n, 0)`, `rowsBetween(unbounded, unbounded)`;
   `rangeBetween` with numeric offsets
 - Running windows for aggregates other than sum/avg/min/max/count/first/last
-- `pandas_udf` (mappable to `map_batches` — fast path, planned)
 - `posexplode`, `exceptAll`, `intersectAll`, `show(vertical=True)`
 - Hash/crypto functions: `md5`, `sha1`, `sha2`, `crc32`, `hash`, `xxhash64`;
   `soundex`, `levenshtein` (candidates for a small rust plugin)
@@ -60,14 +59,16 @@ These run and return correct results; they just do nothing:
   era `G`, quarter `Q` in format strings, `w` (week-year), zone-id `V/O/x`
 - `write.partitionBy` (single-file writes), write mode `append`, `saveAsTable`,
   `insertInto`, ORC, JDBC, Delta (delta-rs planned), `struct<...>` in DDL strings
-- `spark.udf.register`, `df.crosstab`, `df.stat.*`, `df.summary`
+- `spark.udf.register`, `df.summary`,
+  `df.stat.freqItems` / `crosstab` / `sampleBy` (corr/cov/approxQuantile work)
 - `TimestampType` session-timezone semantics (`spark.sql.session.timeZone` is
   stored but not yet applied to parsing/formatting; timestamps are naive)
 
 ## Performance notes (supported, but mind the cost)
 
 - `F.udf` runs row-wise Python via `map_elements` — correct but 10–100×
-  slower than native expressions; it warns on use.
+  slower than native expressions; it warns on use. Prefer `F.pandas_udf`,
+  which maps to vectorized `map_batches` and stays fast.
 - `groupBy().pivot()` without an explicit `values=` list scans the pivot
   column eagerly to discover values (Spark does the same).
 - `sample`/`randomSplit`/`checkpoint`/`describe` materialize the frame.

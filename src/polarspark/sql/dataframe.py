@@ -112,6 +112,47 @@ class DataFrame:
             df = df.withColumn(name, col)
         return df
 
+    def toDF(self, *names: str) -> "DataFrame":
+        current = self.columns
+        if len(names) != len(current):
+            raise ValueError(f"toDF: expected {len(current)} names, got {len(names)}")
+        return DataFrame(self._lf.rename(dict(zip(current, names))), self._session)
+
+    def transform(self, func, *args: Any, **kwargs: Any) -> "DataFrame":
+        return func(self, *args, **kwargs)
+
+    def unpivot(self, ids: Any, values: Any, variableColumnName: str,
+                valueColumnName: str) -> "DataFrame":
+        ids = [ids] if isinstance(ids, str) else list(ids)
+        values = [values] if isinstance(values, str) else (
+            list(values) if values is not None
+            else [c for c in self.columns if c not in ids]
+        )
+        return DataFrame(
+            self._lf.unpivot(on=values, index=ids,
+                             variable_name=variableColumnName,
+                             value_name=valueColumnName),
+            self._session,
+        )
+
+    def melt(self, ids: Any, values: Any, variableColumnName: str,
+             valueColumnName: str) -> "DataFrame":
+        return self.unpivot(ids, values, variableColumnName, valueColumnName)
+
+    @property
+    def stat(self) -> "DataFrameStatFunctions":
+        return DataFrameStatFunctions(self)
+
+    def corr(self, col1: str, col2: str, method: str = "pearson") -> float:
+        return self.stat.corr(col1, col2, method)
+
+    def cov(self, col1: str, col2: str) -> float:
+        return self.stat.cov(col1, col2)
+
+    def approxQuantile(self, col: Any, probabilities: list[float],
+                       relativeError: float = 0.0) -> list[float]:
+        return self.stat.approxQuantile(col, probabilities, relativeError)
+
     def withColumnRenamed(self, old: str, new: str) -> "DataFrame":
         if old not in self.columns:
             return self  # Spark silently no-ops
@@ -461,6 +502,45 @@ class DataFrame:
     def __repr__(self) -> str:
         cols = ", ".join(f"{n}: {t}" for n, t in self.dtypes)
         return f"DataFrame[{cols}]"
+
+
+class DataFrameStatFunctions:
+    def __init__(self, df: DataFrame):
+        self._df = df
+
+    def corr(self, col1: str, col2: str, method: str = "pearson") -> float:
+        if method != "pearson":
+            unsupported(f"stat.corr method {method!r}")
+        return self._df._lf.select(
+            pl.corr(pl.col(col1).cast(pl.Float64), pl.col(col2).cast(pl.Float64))
+        ).collect().item()
+
+    def cov(self, col1: str, col2: str) -> float:
+        return self._df._lf.select(
+            pl.cov(pl.col(col1).cast(pl.Float64), pl.col(col2).cast(pl.Float64), ddof=1)
+        ).collect().item()
+
+    def approxQuantile(self, col: Any, probabilities: list[float],
+                       relativeError: float = 0.0) -> list:
+        if isinstance(col, (list, tuple)):
+            return [self.approxQuantile(c, probabilities, relativeError) for c in col]
+        out = self._df._lf.select(
+            [pl.col(col).cast(pl.Float64).quantile(p, interpolation="lower").alias(str(i))
+             for i, p in enumerate(probabilities)]
+        ).collect()
+        return list(out.row(0))
+
+    def freqItems(self, cols: list[str], support: float | None = None):
+        unsupported("stat.freqItems")
+        raise AssertionError("unreachable")
+
+    def crosstab(self, col1: str, col2: str):
+        unsupported("stat.crosstab")
+        raise AssertionError("unreachable")
+
+    def sampleBy(self, col: str, fractions: dict, seed: int | None = None):
+        unsupported("stat.sampleBy")
+        raise AssertionError("unreachable")
 
 
 class DataFrameNaFunctions:

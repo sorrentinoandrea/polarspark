@@ -393,6 +393,30 @@ def mode(c: Any) -> Column:
     return Column(_c(c).drop_nulls().mode().first())
 
 
+def any_value(c: Any, ignoreNulls: bool = False) -> Column:
+    e = _c(c)
+    return Column(e.drop_nulls().first() if ignoreNulls else e.first())
+
+
+def bool_and(c: Any) -> Column:
+    return Column(_c(c).drop_nulls().all())
+
+
+every = bool_and
+
+
+def bool_or(c: Any) -> Column:
+    return Column(_c(c).drop_nulls().any())
+
+
+some = bool_or
+
+
+def count_if(c: Any) -> Column:
+    e = _c(c)
+    return Column(e.filter(e).count().cast(pl.Int64))
+
+
 # --- strings -----------------------------------------------------------------------
 
 def upper(c: Any) -> Column:
@@ -930,6 +954,41 @@ def sequence(start: Any, stop: Any, step: Any = None) -> Column:
                                 _c(step) if step is not None else 1, dtype=pl.Int64))
 
 
+def array_remove(c: Any, element: Any) -> Column:
+    # Spark: removes elements equal to `element`; NULL elements are kept
+    return Column(_c(c).list.eval(
+        pl.element().filter(~pl.element().eq_missing(element))
+    ))
+
+
+def array_compact(c: Any) -> Column:
+    return Column(_c(c).list.drop_nulls())
+
+
+# --- higher-order functions (lambdas over array elements) ------------------------
+
+def transform(c: Any, f: Callable) -> Column:
+    """F.transform(col, lambda x: ...) -> polars list.eval."""
+    body = f(Column(pl.element()))
+    return Column(_c(c).list.eval(body.expr))
+
+
+def filter(c: Any, f: Callable) -> Column:  # noqa: A001
+    body = f(Column(pl.element()))
+    return Column(_c(c).list.eval(pl.element().filter(body.expr)))
+
+
+def exists(c: Any, f: Callable) -> Column:
+    body = f(Column(pl.element()))
+    # ignore_nulls=False = Kleene logic, matching Spark's three-valued EXISTS
+    return Column(_c(c).list.eval(body.expr.any(ignore_nulls=False)).list.first())
+
+
+def forall(c: Any, f: Callable) -> Column:
+    body = f(Column(pl.element()))
+    return Column(_c(c).list.eval(body.expr.all(ignore_nulls=False)).list.first())
+
+
 # --- structs ----------------------------------------------------------------------
 
 def struct(*cols: Any) -> Column:
@@ -1027,5 +1086,27 @@ def udf(f: Callable | None = None, returnType: Any = None):
 
 
 def pandas_udf(f: Callable | None = None, returnType: Any = None, functionType: Any = None):
-    from polarspark.errors import unsupported as _u
-    _u("pandas_udf", "wrap the logic with map_batches via F.udf for now")
+    """Series-to-series pandas UDF -> polars map_batches (stays vectorized)."""
+    if isinstance(returnType, str):
+        returnType = T.parse_type_name(returnType)
+
+    def wrap(fn: Callable):
+        rt = returnType or T.StringType()
+
+        def call(*cols: Any) -> Column:
+            exprs = [_c(c) for c in cols]
+
+            def run(s: pl.Series) -> pl.Series:
+                if _b.len(exprs) == 1:
+                    out = fn(s.to_pandas())
+                else:
+                    frame = s.struct.unnest().to_pandas()
+                    out = fn(*(frame[c] for c in frame.columns))
+                return pl.from_pandas(out)
+
+            src = exprs[0] if _b.len(exprs) == 1 else pl.struct(exprs)
+            return Column(src.map_batches(run, return_dtype=rt.to_polars()))
+
+        return call
+
+    return wrap(f) if callable(f) else wrap
