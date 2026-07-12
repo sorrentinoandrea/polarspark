@@ -56,6 +56,25 @@ class DataFrameReader:
         sources = [_expand(p, "parquet") for p in paths]
         lf = pl.concat([pl.scan_parquet(s) for s in sources]) if len(sources) > 1 \
             else pl.scan_parquet(sources[0])
+        lf = _localize_timestamps(lf, self._session)
+        # Spark 3.x writes timestamps as legacy INT96, which polars surfaces as
+        # NAIVE datetimes; Spark's embedded schema tells us they are UTC instants
+        int96_ts = set()
+        for p in paths:
+            int96_ts |= _spark_utc_timestamp_cols(p)
+        if int96_ts:
+            tz = _session_tz(self._session)
+            schema = lf.collect_schema()
+            exprs = [
+                pl.col(n).dt.replace_time_zone("UTC")
+                .dt.convert_time_zone(tz).dt.replace_time_zone(None)
+                for n in int96_ts
+                if n in schema.names()
+                and schema[n].base_type() == pl.Datetime
+                and not schema[n].time_zone  # type: ignore[attr-defined]
+            ]
+            if exprs:
+                lf = lf.with_columns(exprs)
         return DataFrame(lf, self._session)
 
     def csv(self, path: str, header: bool | None = None, sep: str | None = None,
@@ -115,6 +134,64 @@ def _expand(path: str, ext: str) -> str:
     return path
 
 
+def _spark_utc_timestamp_cols(path: str) -> set[str]:
+    """Column names Spark's embedded parquet metadata declares as 'timestamp'
+    (UTC-adjusted instants), needed because INT96 carries no tz in polars."""
+    import glob as _glob
+    import json
+
+    try:
+        p = Path(path)
+        if p.is_dir():
+            parts = sorted(str(x) for x in p.rglob("*.parquet"))
+        elif any(ch in path for ch in "*?["):
+            parts = sorted(_glob.glob(path, recursive=True))
+        else:
+            parts = [path]
+        if not parts:
+            return set()
+        meta = pl.read_parquet_metadata(parts[0])
+        raw = meta.get("org.apache.spark.sql.parquet.row.metadata")
+        if not raw:
+            return set()
+        fields = json.loads(raw).get("fields", [])
+        return {f["name"] for f in fields if f.get("type") == "timestamp"}
+    except Exception:  # noqa: BLE001 — metadata sniffing must never break reads
+        return set()
+
+
+def _session_tz(session) -> str:
+    if session is None:
+        return "UTC"
+    return session.conf.get("spark.sql.session.timeZone", "UTC")
+
+
+def _localize_timestamps(lf: pl.LazyFrame, session) -> pl.LazyFrame:
+    """Spark parquet timestamps are UTC-adjusted instants; polarspark's model
+    is naive session-timezone wall time — convert on the way in."""
+    tz = _session_tz(session)
+    exprs = [
+        pl.col(name).dt.convert_time_zone(tz).dt.replace_time_zone(None)
+        for name, dt in lf.collect_schema().items()
+        if dt.base_type() == pl.Datetime and dt.time_zone  # type: ignore[attr-defined]
+    ]
+    return lf.with_columns(exprs) if exprs else lf
+
+
+def _delocalize_timestamps(lf: pl.LazyFrame, session) -> pl.LazyFrame:
+    """...and anchor naive wall times back to UTC-adjusted instants on the way
+    out, so real Spark reads the exact same moments."""
+    tz = _session_tz(session)
+    exprs = [
+        pl.col(name)
+        .dt.replace_time_zone(tz, ambiguous="earliest")
+        .dt.convert_time_zone("UTC")
+        for name, dt in lf.collect_schema().items()
+        if dt.base_type() == pl.Datetime and not dt.time_zone  # type: ignore[attr-defined]
+    ]
+    return lf.with_columns(exprs) if exprs else lf
+
+
 class DataFrameWriter:
     def __init__(self, df):
         self._df = df
@@ -159,7 +236,7 @@ class DataFrameWriter:
         if self._mode == "ignore" and os.path.exists(path):
             return
         _clear(path)
-        self._df._lf.sink_parquet(path)
+        _delocalize_timestamps(self._df._lf, self._df._session).sink_parquet(path)
 
     def csv(self, path: str, mode: str | None = None, header: bool | None = None,
             sep: str | None = None, **_: Any) -> None:

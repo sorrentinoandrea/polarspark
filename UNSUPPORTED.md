@@ -40,6 +40,10 @@ These run and return correct results; they just do nothing:
 | `percentile_approx` / `approx_count_distinct` | different approximation algorithms; values agree only approximately | — |
 | `spark.sql()` dialect | polars' SQL engine (PostgreSQL-flavored); most simple SELECT/GROUP BY/JOIN work, Spark-specific syntax (`LATERAL VIEW`, hints, `DISTRIBUTE BY`) does not | — |
 | Float formatting in `show()`/casts to string | minor formatting differences | — |
+| Timestamps in `collect()` | naive datetimes holding **session-timezone** wall time | naive datetimes in the **driver OS** timezone — identical whenever driver TZ == session TZ (run drivers in UTC) |
+| `TimestampNTZType` | collapses into `TimestampType` (both are naive polars datetimes) | distinct types |
+| `cast(timestamp -> long)` | polars yields microseconds since epoch, Spark yields seconds | use `F.unix_timestamp()` instead, which is correct on both |
+| Timestamps in CSV/JSON output | naive ISO strings without offset | session-tz offset suffix |
 | `sample`, `randomSplit` | materialize eagerly; different rows than Spark for the same seed | — |
 
 ## 4. Not yet implemented (raise loudly today; implementable on demand)
@@ -61,8 +65,6 @@ These run and return correct results; they just do nothing:
   `insertInto`, ORC, JDBC, Delta (delta-rs planned), `struct<...>` in DDL strings
 - `spark.udf.register`, `df.summary`,
   `df.stat.freqItems` / `crosstab` / `sampleBy` (corr/cov/approxQuantile work)
-- `TimestampType` session-timezone semantics (`spark.sql.session.timeZone` is
-  stored but not yet applied to parsing/formatting; timestamps are naive)
 
 ## Performance notes (supported, but mind the cost)
 

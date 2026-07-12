@@ -676,14 +676,24 @@ def java_datetime_format_to_chrono(fmt: str) -> str:
     return "".join(out)
 
 
+def _session_tz() -> str:
+    """Session timezone at expression-build time (like Spark's analyzer)."""
+    from polarspark.sql.session import SparkSession
+    s = SparkSession.getActiveSession()
+    return s.conf.get("spark.sql.session.timeZone", "UTC") if s else "UTC"
+
+
 def current_date() -> Column:
     import datetime as _dt
-    return Column(pl.lit(_dt.date.today()))
+    from zoneinfo import ZoneInfo
+    return Column(pl.lit(_dt.datetime.now(ZoneInfo(_session_tz())).date()))
 
 
 def current_timestamp() -> Column:
     import datetime as _dt
-    return Column(pl.lit(_dt.datetime.now()))
+    from zoneinfo import ZoneInfo
+    now_wall = _dt.datetime.now(ZoneInfo(_session_tz())).replace(tzinfo=None)
+    return Column(pl.lit(now_wall, dtype=pl.Datetime("us")))
 
 
 now = current_timestamp
@@ -813,18 +823,60 @@ def unix_timestamp(c: Any = None, format: str = "yyyy-MM-dd HH:mm:ss") -> Column
         import time
         return Column(pl.lit(int(time.time()), dtype=pl.Int64))
     e = _c(c)
+    # The parsed value is wall-clock time in the session timezone; anchor it
+    # there before taking the epoch (DST overlaps resolve to the earlier
+    # offset, like java.time)
     parsed = e.str.to_datetime(java_datetime_format_to_chrono(format), strict=False,
                                time_unit="us")
-    return Column(parsed.dt.epoch("s").cast(pl.Int64))
+    return Column(
+        parsed.dt.replace_time_zone(_session_tz(), ambiguous="earliest")
+        .dt.epoch("s").cast(pl.Int64)
+    )
 
 
 def from_unixtime(c: Any, format: str = "yyyy-MM-dd HH:mm:ss") -> Column:  # noqa: A002
-    e = (_c(c).cast(pl.Int64) * 1_000_000).cast(pl.Datetime("us"))
-    return Column(e.dt.to_string(java_datetime_format_to_chrono(format)))
+    wall = (
+        (_c(c).cast(pl.Int64) * 1_000_000).cast(pl.Datetime("us"))
+        .dt.replace_time_zone("UTC")
+        .dt.convert_time_zone(_session_tz())
+        .dt.replace_time_zone(None)
+    )
+    return Column(wall.dt.to_string(java_datetime_format_to_chrono(format)))
 
 
 def timestamp_seconds(c: Any) -> Column:
-    return Column((_c(c).cast(pl.Float64) * 1_000_000).cast(pl.Int64).cast(pl.Datetime("us")))
+    return Column(
+        (_c(c).cast(pl.Float64) * 1_000_000).cast(pl.Int64).cast(pl.Datetime("us"))
+        .dt.replace_time_zone("UTC")
+        .dt.convert_time_zone(_session_tz())
+        .dt.replace_time_zone(None)
+    )
+
+
+def to_utc_timestamp(c: Any, tz: str) -> Column:
+    # input is a wall time in `tz`; result is the corresponding UTC wall time
+    return Column(
+        _c(c).dt.replace_time_zone(tz, ambiguous="earliest")
+        .dt.convert_time_zone("UTC").dt.replace_time_zone(None)
+    )
+
+
+def from_utc_timestamp(c: Any, tz: str) -> Column:
+    return Column(
+        _c(c).dt.replace_time_zone("UTC")
+        .dt.convert_time_zone(tz).dt.replace_time_zone(None)
+    )
+
+
+def convert_timezone(sourceTz: Any, targetTz: Any, sourceTs: Any = None) -> Column:
+    src = _session_tz() if sourceTz is None else sourceTz
+    if isinstance(src, Column) or isinstance(targetTz, Column):
+        unsupported("convert_timezone with Column timezone arguments",
+                    "pass plain timezone-name strings")
+    return Column(
+        _c(sourceTs).dt.replace_time_zone(src, ambiguous="earliest")
+        .dt.convert_time_zone(targetTz).dt.replace_time_zone(None)
+    )
 
 
 def make_date(y: Any, m: Any, d: Any) -> Column:

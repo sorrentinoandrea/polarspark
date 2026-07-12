@@ -221,7 +221,10 @@ def from_polars(dtype: pl.DataType) -> DataType:
     if base in simple:
         return simple[base]()
     if base == pl.Datetime:
-        return TimestampType() if dtype.time_zone else TimestampNTZType()  # type: ignore[attr-defined]
+        # polarspark's model: TimestampType is a NAIVE datetime holding
+        # session-timezone wall-clock time (see UNSUPPORTED.md), so naive maps
+        # to TimestampType. The NTZ distinction is not preserved.
+        return TimestampType()
     if base == pl.Decimal:
         return DecimalType(dtype.precision or 38, dtype.scale or 0)  # type: ignore[attr-defined]
     if base in (pl.List, pl.Array):
