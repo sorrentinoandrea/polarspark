@@ -1,0 +1,75 @@
+# Unsupported constructs
+
+The canonical list of pyspark surface that polarspark does not run, split by
+*why*. Everything here fails **loudly** (`PolarsparkNotImplementedError`) —
+nothing silently returns different results than Spark. Updated as coverage
+grows; items move off this list, they never silently change behavior.
+
+## 1. Cannot work (no faithful polars mapping exists)
+
+| Construct | Why | Workaround |
+|---|---|---|
+| RDD API (`df.rdd`, `sparkContext`, `parallelize`) | polars has no row-level distributed collection | stay on the DataFrame API |
+| `MapType` / `create_map` / `map_keys` / `map_values` | polars has no map dtype | `ArrayType(StructType([key, value]))` or a fixed-field struct |
+| Structured Streaming (`readStream`, `writeStream`) | no streaming engine in polars | real Spark |
+| `F.rand()` / `F.randn()` | can never produce the same rows as Spark (different RNG, no seed parity) — silent divergence by construction | generate randomness outside the shared pipeline |
+| `input_file_name()` | polars does not track source file per row | derive from the path you scanned |
+| Regex backreferences and lookaround (`\1`, `(?=`, `(?!`, `(?<=`, `(?<!`) in `rlike`/`regexp_*`/`split` | Rust regex engine has no such constructs | rewrite the pattern |
+| `df.alias("a")` + qualified refs (`col("a.x")`) for self-joins | polars has no per-frame namespaces; duplicate names are illegal | rename columns before joining |
+| Exact nondeterminism parity (row order after shuffle, tie-breaking in `first`/`row_number` ties, `monotonically_increasing_id` values) | Spark itself doesn't guarantee these | don't depend on them on either engine |
+
+## 2. Accepted no-ops (performance hints that have no polars meaning)
+
+These run and return correct results; they just do nothing:
+
+`repartition`, `coalesce(n)`, `hint`, `broadcast`, `persist`/`unpersist`
+(persist maps to polars plan caching), `master(...)`, `enableHiveSupport()`,
+`spark.conf` keys we don't consume, `numPartitions` arguments.
+
+`spark_partition_id()` returns 0 for every row (single "partition").
+
+## 3. Known semantic divergences (deliberate, documented)
+
+| Area | polarspark behavior | Spark behavior |
+|---|---|---|
+| ANSI mode | fidelity target is **non-ANSI** Spark 3.5: invalid casts give NULL | ANSI Spark raises |
+| Integer overflow | polars errors or saturates depending on op | non-ANSI Spark wraps silently — if you relied on wrapping, that's a bug anyway |
+| Case-insensitive column names | polarspark is always case-sensitive | Spark default resolves `ID` == `id` |
+| Duplicate column names after join | loud error at plan time | Spark allows, then errors at first ambiguous use |
+| Join with overlapping non-key columns | right side gets `_right` suffix (polars rule) | Spark keeps two columns with the same name |
+| `percentile_approx` / `approx_count_distinct` | different approximation algorithms; values agree only approximately | — |
+| `spark.sql()` dialect | polars' SQL engine (PostgreSQL-flavored); most simple SELECT/GROUP BY/JOIN work, Spark-specific syntax (`LATERAL VIEW`, hints, `DISTRIBUTE BY`) does not | — |
+| Float formatting in `show()`/casts to string | minor formatting differences | — |
+| `sample`, `randomSplit` | materialize eagerly; different rows than Spark for the same seed | — |
+
+## 4. Not yet implemented (raise loudly today; implementable on demand)
+
+- `join` on a Column condition (`df.a == other.b`) — needs polars `join_where`
+  mapping; use `on="name"` / `on=[...]` for now
+- Window frames other than: default, `rowsBetween(unboundedPreceding, currentRow)`,
+  `rowsBetween(-n, 0)`, `rowsBetween(unbounded, unbounded)`;
+  `rangeBetween` with numeric offsets
+- Running windows for aggregates other than sum/avg/min/max/count/first/last
+- `pandas_udf` (mappable to `map_batches` — fast path, planned)
+- `posexplode`, `exceptAll`, `intersectAll`, `show(vertical=True)`
+- Hash/crypto functions: `md5`, `sha1`, `sha2`, `crc32`, `hash`, `xxhash64`;
+  `soundex`, `levenshtein` (candidates for a small rust plugin)
+- `split` with a regex pattern or `limit` argument; `locate` with `pos != 1`;
+  multi-character pad in `lpad`/`rpad`
+- Date format tokens without a chrono equivalent: week-of-month `W/F`,
+  era `G`, quarter `Q` in format strings, `w` (week-year), zone-id `V/O/x`
+- `write.partitionBy` (single-file writes), write mode `append`, `saveAsTable`,
+  `insertInto`, ORC, JDBC, Delta (delta-rs planned), `struct<...>` in DDL strings
+- `spark.udf.register`, `df.crosstab`, `df.stat.*`, `df.summary`
+- `TimestampType` session-timezone semantics (`spark.sql.session.timeZone` is
+  stored but not yet applied to parsing/formatting; timestamps are naive)
+
+## Performance notes (supported, but mind the cost)
+
+- `F.udf` runs row-wise Python via `map_elements` — correct but 10–100×
+  slower than native expressions; it warns on use.
+- `groupBy().pivot()` without an explicit `values=` list scans the pivot
+  column eagerly to discover values (Spark does the same).
+- `sample`/`randomSplit`/`checkpoint`/`describe` materialize the frame.
+- Every window spec with an `orderBy` costs one sort of the frame (Spark
+  pays the same in its window exchange).
