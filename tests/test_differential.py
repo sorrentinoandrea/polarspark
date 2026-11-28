@@ -566,6 +566,40 @@ def test_window_ntile(check):
     check(build)
 
 
+def test_window_nth_value(check):
+    # NULL where the frame has fewer than n rows (a partition shorter than n,
+    # the first rows of a running frame); the default RANGE frame takes in the
+    # row's peers (price ties); an unbounded frame gives every row the value
+    def build(s, F, W):
+        by_customer = W.partitionBy("customer").orderBy("order_id")
+        by_price = W.orderBy("price")
+        return _orders(s).select(
+            "order_id",
+            F.nth_value("qty", 2).over(by_customer).alias("n2"),
+            F.nth_value("price", 2).over(by_price).alias("tie2"),
+            F.nth_value("price", 4).over(by_price).alias("tie4"),
+            F.nth_value("order_id", 9).over(by_price).alias("past_end"),
+            F.nth_value(F.col("qty") * 2, 2).over(
+                by_customer.rowsBetween(W.unboundedPreceding, W.currentRow)).alias("rows"),
+            F.nth_value("qty", 2).over(
+                by_customer.rowsBetween(W.unboundedPreceding, W.unboundedFollowing)).alias("all"),
+            F.nth_value("product", 3).over(
+                W.orderBy("product").rangeBetween(W.unboundedPreceding, W.unboundedFollowing)
+            ).alias("range_all"),
+        )
+    check(build)
+
+
+def test_window_nth_value_sliding_frame_is_unsupported(ps):
+    from polarspark.errors import PolarsparkNotImplementedError
+    from polarspark.sql import Window as W
+    from polarspark.sql import functions as F
+
+    w = W.orderBy("order_id").rowsBetween(-1, 0)
+    with pytest.raises(PolarsparkNotImplementedError, match="nth_value over window frame"):
+        _orders(ps).select(F.nth_value("qty", 2).over(w))
+
+
 def test_window_aggregates_of_literals(check):
     # count(*) and literal sources over ordered windows: running, with peers
     # (product ties), sliding, and over a whole partition

@@ -259,10 +259,7 @@ def _ranking_expr(kind: str, args: tuple, w: _Window, df: Any) -> pl.Expr:
             .otherwise(pl.lit(0.0))
         )
     if kind == "cume_dist":
-        last_peer_rn = (
-            pl.when(ok.is_last_distinct()).then(rn).otherwise(None).backward_fill()
-        )
-        return last_peer_rn.cast(pl.Float64) / n
+        return _last_peer_rn(ok, rn).cast(pl.Float64) / n
     if kind == "ntile":
         (buckets,) = args
         q, r = n // buckets, n % buckets
@@ -284,22 +281,40 @@ def _ranking_expr(kind: str, args: tuple, w: _Window, df: Any) -> pl.Expr:
         return e.shift(shift, fill_value=default)
     if kind == "nth_value":
         source, k = args
-        e = resolve_input(source, df)
-        return pl.when(_rn() >= k).then(e.get(k - 1)).otherwise(None)
+        # the partition's k-th value (null when it has fewer rows), for the
+        # rows whose frame reaches the k-th row
+        nth = resolve_input(source, df).get(k - 1, null_on_oob=True)
+        if _whole_partition(w.frame):
+            return nth
+        if w.frame == ("rows", Window.unboundedPreceding, Window.currentRow):
+            reached = rn >= k
+        elif w.frame in (None, ("range", Window.unboundedPreceding, Window.currentRow)):
+            reached = _last_peer_rn(ok, rn) >= k  # a RANGE frame takes in the row's peers
+        else:
+            unsupported(
+                f"nth_value over window frame {w.frame}",
+                "supported: default, rowsBetween(unbounded, current), unbounded..unbounded",
+            )
+        return pl.when(reached).then(nth).otherwise(None)
     unsupported(f"window function {kind}")
     raise AssertionError("unreachable")
+
+
+def _whole_partition(frame: tuple[str, int, int] | None) -> bool:
+    return frame in (("rows", Window.unboundedPreceding, Window.unboundedFollowing),
+                     ("range", Window.unboundedPreceding, Window.unboundedFollowing))
+
+
+def _last_peer_rn(ok: pl.Expr, rn: pl.Expr) -> pl.Expr:
+    """Each row's last peer's row number, where its RANGE ... CURRENT ROW frame ends."""
+    return pl.when(ok.is_last_distinct()).then(rn).otherwise(None).backward_fill()
 
 
 def _agg_window_expr(inner: Column, w: _Window, df: Any) -> pl.Expr:
     frame = w.frame
     ordered = bool(w.order)
 
-    whole_partition = (
-        not ordered
-        or frame == ("rows", Window.unboundedPreceding, Window.unboundedFollowing)
-        or frame == ("range", Window.unboundedPreceding, Window.unboundedFollowing)
-    )
-    if whole_partition:
+    if not ordered or _whole_partition(frame):
         return inner._resolve(df)  # .over(part) appended by caller broadcasts the scalar
 
     agg = getattr(inner, "_agg", None)

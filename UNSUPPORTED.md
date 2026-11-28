@@ -54,7 +54,8 @@ These run and return correct results; they just do nothing:
   mapping; use `on="name"` / `on=[...]` for now
 - Window frames other than: default, `rowsBetween(unboundedPreceding, currentRow)`,
   `rowsBetween(-n, 0)`, `rowsBetween(unbounded, unbounded)`;
-  `rangeBetween` with numeric offsets
+  `rangeBetween` with numeric offsets. `nth_value` takes the same frames except
+  `rowsBetween(-n, 0)`
 - Running windows for aggregates other than sum/avg/min/max/count/first/last
 - `posexplode`, `exceptAll`, `intersectAll`, `show(vertical=True)`
 - Hash/crypto functions: `md5`, `sha1`, `sha2`, `crc32`, `hash`, `xxhash64`;
