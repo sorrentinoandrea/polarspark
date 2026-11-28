@@ -400,6 +400,16 @@ def test_instr_locate_count_characters(check):
     ))
 
 
+def test_string_predicate_functions_take_columns(check):
+    check(lambda s, F, W: _search(s).select(
+        "s", "sub",
+        F.startswith("s", "sub").alias("sw"),
+        F.endswith("s", "sub").alias("ew"),
+        F.contains("s", "sub").alias("ct"),
+        F.startswith(F.col("s"), F.lit("a")).alias("swl"),
+    ))
+
+
 def test_regex(check):
     check(lambda s, F, W: _orders(s).select(
         F.regexp_replace("customer", "[aeiou]", "#").alias("rr"),

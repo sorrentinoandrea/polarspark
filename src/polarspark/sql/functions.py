@@ -590,16 +590,19 @@ def ltrim_ws(c):  # helper parity, not part of pyspark
     return ltrim(c)
 
 
+# Both arguments are columns or column names, unlike the Column methods of the
+# same name, which take a literal.
+
 def startswith(c: Any, prefix: Any) -> Column:
-    return Column(_c(c).str.starts_with(_c(prefix) if isinstance(prefix, Column) else pl.lit(prefix)))
+    return Column(_c(c).str.starts_with(_c(prefix)))
 
 
 def endswith(c: Any, suffix: Any) -> Column:
-    return Column(_c(c).str.ends_with(_c(suffix) if isinstance(suffix, Column) else pl.lit(suffix)))
+    return Column(_c(c).str.ends_with(_c(suffix)))
 
 
 def contains(c: Any, inner: Any) -> Column:
-    return Column(_c(c).str.contains(_c(inner) if isinstance(inner, Column) else pl.lit(inner), literal=True))
+    return Column(_c(c).str.contains(_c(inner), literal=True))
 
 
 # left and right: n is a column, a column name or an int; '' when n <= 0
