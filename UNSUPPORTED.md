@@ -35,8 +35,7 @@ These run and return correct results; they just do nothing:
 | ANSI mode | fidelity target is **non-ANSI** Spark 3.5: invalid casts give NULL | ANSI Spark raises |
 | Integer overflow | polars errors or saturates depending on op | non-ANSI Spark wraps silently — if you relied on wrapping, that's a bug anyway |
 | Case-insensitive column names | polarspark is always case-sensitive | Spark default resolves `ID` == `id` |
-| Duplicate column names after join | loud error at plan time | Spark allows, then errors at first ambiguous use |
-| Join with overlapping non-key columns | right side gets `_right` suffix (polars rule) | Spark keeps two columns with the same name |
+| Join with overlapping non-key columns (`join` inner/left/right/outer, `crossJoin`, self-joins) | `AnalysisException` when the join is built; rename or drop the column on one side first. Semi and anti joins are unaffected (they return only the left side's columns) | Spark keeps both same-named columns; `other["x"]` picks the right one, and only a plain-name reference (`"x"`) fails as ambiguous. Lifted by [ADR 0001](adr/0001-column-identity-and-hardening-plan.md) stage 6 |
 | `percentile_approx` / `approx_count_distinct` | different approximation algorithms; values agree only approximately | — |
 | `spark.sql()` dialect | polars' SQL engine (PostgreSQL-flavored); most simple SELECT/GROUP BY/JOIN work, Spark-specific syntax (`LATERAL VIEW`, hints, `DISTRIBUTE BY`) does not | — |
 | Float formatting in `show()`/casts to string | minor formatting differences | — |

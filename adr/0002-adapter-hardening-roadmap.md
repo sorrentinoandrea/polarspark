@@ -19,7 +19,7 @@ track starts with its own ADR, which links back here.
 | Track | Status | Notes |
 |---|---|---|
 | Local Spark oracle | **Done**, stage 1 of 0001 | Java 17 in the dev container; missing Spark reports skip, not pass; CI sets `POLARSPARK_REQUIRE_SPARK=1` so a missing Spark fails there. Every other track depends on it. |
-| Join stopgap | **Active**, stage 2 of 0001 | Raise on overlapping non-key columns; removes a silent wrong result. |
+| Join stopgap | **Done**, stage 2 of 0001 | Raise on overlapping non-key columns; removes a silent wrong result. |
 | Column identity | **Active**, [0001](0001-column-identity-and-hardening-plan.md) | Spark-style column IDs, deferred resolution, qualifiers, Column-condition joins, case-insensitive names. |
 | Spark-exact Rust kernels | Deferred | Polars plugin crate: `hash`/`xxhash64`, `approx_count_distinct`, Java-compatible regex, Java date tokens, `levenshtein`/`soundex`. Separate maturin package. |
 | `input_file_name()` | Deferred | Implementable via Polars `include_file_paths` on scans; hidden column, `file://` URI format. |

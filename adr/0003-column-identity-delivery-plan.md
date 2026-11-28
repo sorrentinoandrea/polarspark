@@ -24,8 +24,8 @@ own, in this order:
 
 | PR | Stage (0001) | Scope | Why it is separate | Status |
 |---|---|---|---|---|
-| 1 | 2 — Stopgap | Raise `AnalysisException` at join time when non-key columns overlap; update UNSUPPORTED.md §3 | Small; removes today's silent wrong result now instead of after the refactor | Next |
-| 2 | 3 — Spec as tests | Differential tests for every namespace case, marked `xfail(strict=True)` with a reason | Tests only, no production code; 0001 flags it for the closest review | Planned |
+| 1 | 2 — Stopgap | Raise `AnalysisException` at join time when non-key columns overlap; update UNSUPPORTED.md §3 | Small; removes today's silent wrong result now instead of after the refactor | Done |
+| 2 | 3 — Spec as tests | Differential tests for every namespace case, marked `xfail(strict=True)` with a reason | Tests only, no production code; 0001 flags it for the closest review | Next |
 | 3 | 4 — Column IDs | Output-column list and unique internal names in `DataFrame`; display names restored at actions | Must change no observable behavior, which is only checkable in isolation | Planned |
 | 4 | 5a — `Column` class | The new deferred-resolution `Column`, with the fallback that resolves plain names as today | 0001 requires one review of this class before the mechanical migration | Planned |
 | 5 | 5b — Migrate `functions.py` | Move `functions.py` onto the new `Column` | Largest module; suite green before the next one starts | Planned |

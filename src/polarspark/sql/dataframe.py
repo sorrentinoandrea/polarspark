@@ -228,13 +228,29 @@ class DataFrame:
                 "polarspark joins need column names: on='key' or on=['k1', 'k2']",
             )
         keys = [on] if isinstance(on, str) else list(on)
+        if how not in ("semi", "anti"):
+            self._check_join_overlap(other, keys, "join")
         return DataFrame(
             self._lf.join(other._lf, on=keys, how=how, coalesce=True),
             self._session,
         )
 
     def crossJoin(self, other: "DataFrame") -> "DataFrame":
+        self._check_join_overlap(other, [], "crossJoin")
         return DataFrame(self._lf.join(other._lf, how="cross"), self._session)
+
+    def _check_join_overlap(self, other: "DataFrame", keys: list[str], op: str) -> None:
+        # Spark keeps both same-named columns; polars would rename the right one
+        # with a "_right" suffix, so other["x"] would silently resolve to self's x.
+        right = set(other.columns) - set(keys)
+        overlap = [c for c in self.columns if c in right]
+        if overlap:
+            raise AnalysisException(
+                f"{op}: column(s) {overlap} exist on both sides and are not join keys. "
+                "Spark keeps both copies under the same name; polarspark cannot yet "
+                "(UNSUPPORTED.md §3). Rename or drop them on one side before joining, "
+                f"e.g. other.withColumnRenamed({overlap[0]!r}, 'other_{overlap[0]}')."
+            )
 
     def union(self, other: "DataFrame") -> "DataFrame":
         # Spark unions by position, keeping the left frame's names

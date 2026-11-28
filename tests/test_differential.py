@@ -1,6 +1,8 @@
 """Every case builds the same pipeline on polarspark and real PySpark and
-compares results. Without a JVM the polars side still executes (smoke); CI
-runs the full comparison."""
+compares results. Without a JVM the polars side still executes, then the
+test is skipped."""
+
+import pytest
 
 ORDERS = [
     (1, "alice", "widget", 3, 2.50),
@@ -233,6 +235,57 @@ def test_join_semi_anti(check):
 def test_cross_join(check):
     check(lambda s, F, W: _orders(s).select("order_id").crossJoin(
         _cats(s).select("category")))
+
+
+# Overlapping non-key columns raise until column identity lands (ADR 0001 stage 6).
+# Spark accepts these joins, so the raise cases have no Spark result to compare.
+
+def _named(spark, label):
+    return spark.createDataFrame([(1, f"{label}-name")], "id INT, name STRING")
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "outer", "full_outer"])
+def test_join_overlapping_non_key_column_raises(ps, how):
+    from polarspark.errors import AnalysisException
+
+    a, b = _named(ps, "a"), _named(ps, "b")
+    with pytest.raises(AnalysisException, match=r"join: column\(s\) \['name'\]"):
+        a.join(b, on="id", how=how)
+    with pytest.raises(AnalysisException, match=r"\['name'\]"):
+        a.join(b, on=["id"], how=how)
+
+
+def test_self_join_raises(ps):
+    from polarspark.errors import AnalysisException
+
+    a = _named(ps, "a")
+    with pytest.raises(AnalysisException, match=r"\['name'\]"):
+        a.join(a, on="id")
+
+
+def test_cross_join_overlapping_columns_raises(ps):
+    from polarspark.errors import AnalysisException
+
+    a, b = _named(ps, "a"), _named(ps, "b")
+    with pytest.raises(AnalysisException, match=r"crossJoin: column\(s\) \['id', 'name'\]"):
+        a.crossJoin(b)
+    with pytest.raises(AnalysisException, match=r"\['id', 'name'\]"):
+        a.join(b, how="cross")
+
+
+def test_join_semi_anti_allow_overlapping_columns(check):
+    for how in ("left_semi", "left_anti"):
+        check(lambda s, F, W: _orders(s).join(
+            _cats(s).withColumn("qty", F.lit(1)), on="product", how=how)
+            .select("order_id", "product", "qty"))
+
+
+def test_join_after_rename_matches_spark(check):
+    def build(s, F, W):
+        a = _orders(s).select("order_id", "product", "qty")
+        b = _orders(s).select("product", "qty").withColumnRenamed("qty", "other_qty")
+        return a.join(b, on="product").select("order_id", "qty", "other_qty")
+    check(build)
 
 
 # --- set ops ------------------------------------------------------------------------------------
