@@ -172,7 +172,7 @@ class Column:
         a, b = self._sql_text(), sql_of(other)
         if reverse:
             a, b = b, a
-        return computed_column(build, self, _input(other), sql=f"({a} {op} {b})")
+        return computed_column(build, self, operand(other), sql=f"({a} {op} {b})")
 
     def _call(self, build: Callable[..., pl.Expr], fn: str, *args: Any,
               inputs: tuple = ()) -> "Column":
@@ -244,11 +244,11 @@ class Column:
         return self._binary(_flipped(_spark_mod), "%", other, reverse=True)
 
     def __pow__(self, other: Any) -> "Column":
-        return computed_column(_spark_pow, self, _input(other),
+        return computed_column(_spark_pow, self, operand(other),
                                sql=f"POWER({self._sql_text()}, {sql_of(other)})")
 
     def __rpow__(self, other: Any) -> "Column":
-        return computed_column(_flipped(_spark_pow), self, _input(other),
+        return computed_column(_flipped(_spark_pow), self, operand(other),
                                sql=f"POWER({sql_of(other)}, {self._sql_text()})")
 
     def __neg__(self) -> "Column":
@@ -259,7 +259,7 @@ class Column:
         return self._binary(operator.eq, "=", other)
 
     def __ne__(self, other: Any) -> "Column":  # type: ignore[override]
-        return computed_column(operator.ne, self, _input(other),
+        return computed_column(operator.ne, self, operand(other),
                                sql=f"(NOT ({self._sql_text()} = {sql_of(other)}))")
 
     def __lt__(self, other: Any) -> "Column":
@@ -318,7 +318,7 @@ class Column:
     def between(self, lower: Any, upper: Any) -> "Column":
         s = self._sql_text()
         return computed_column(
-            lambda e, lo, hi: (e >= lo) & (e <= hi), self, _input(lower), _input(upper),
+            lambda e, lo, hi: (e >= lo) & (e <= hi), self, operand(lower), operand(upper),
             sql=f"(({s} >= {sql_of(lower)}) AND ({s} <= {sql_of(upper)}))",
         )
 
@@ -338,15 +338,15 @@ class Column:
 
     def startswith(self, other: Any) -> "Column":
         return self._call(lambda e, o: e.str.starts_with(o), "startswith", other,
-                          inputs=(_input(other),))
+                          inputs=(operand(other),))
 
     def endswith(self, other: Any) -> "Column":
         return self._call(lambda e, o: e.str.ends_with(o), "endswith", other,
-                          inputs=(_input(other),))
+                          inputs=(operand(other),))
 
     def contains(self, other: Any) -> "Column":
         return self._call(lambda e, o: e.str.contains(o, literal=True), "contains", other,
-                          inputs=(_input(other),))
+                          inputs=(operand(other),))
 
     def substr(self, startPos: int, length: int) -> "Column":
         if not isinstance(startPos, int) or not isinstance(length, int):
@@ -457,10 +457,20 @@ def computed_column(build: Callable[..., pl.Expr], *inputs: Any, **fields: Any) 
     return out
 
 
-def _input(v: Any) -> Any:
+def operand(v: Any) -> Any:
     """An operand as an input: a Column stays deferred; anything else is a
     literal, strings included (Spark reads strings in operators as literals)."""
     return v if isinstance(v, Column) else pl.lit(v)
+
+
+def column_arg(v: Any) -> Any:
+    """A function argument as an input: strings are column names (Spark's
+    rule for ColumnOrName), Columns stay deferred, anything else is a literal."""
+    if isinstance(v, Column):
+        return v
+    if isinstance(v, str):
+        return ref_column(v)
+    return pl.lit(v)
 
 
 def _resolve_tree(root: Column, frame: Any) -> pl.Expr:
@@ -492,9 +502,10 @@ def _resolve_tree(root: Column, frame: Any) -> pl.Expr:
         if waiting:
             stack.extend(waiting)
             continue
-        done[key] = node._build(
+        # a build may end in an unfinished when/then chain: ELSE NULL, as Spark
+        done[key] = _finalize(node._build(
             *[done[id(i)] if isinstance(i, Column) else i for i in node._inputs]
-        )
+        ))
         stack.pop()
     return done[id(root)]
 
@@ -509,10 +520,10 @@ def case_column(branches: list[tuple[Column, Any]], otherwise: Any = _NO_ELSE) -
     extended with .when() or finished with .otherwise().
     """
     body = " ".join(f"WHEN {cond._sql_text()} THEN {sql_of(value)}" for cond, value in branches)
-    inputs = [x for cond, value in branches for x in (cond, _input(value))]
+    inputs = [x for cond, value in branches for x in (cond, operand(value))]
     has_else = otherwise is not _NO_ELSE
     if has_else:
-        inputs.append(_input(otherwise))
+        inputs.append(operand(otherwise))
 
     def build(*exprs: pl.Expr) -> pl.Expr:
         chain = pl.when(exprs[0]).then(exprs[1])

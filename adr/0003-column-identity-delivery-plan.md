@@ -28,8 +28,8 @@ own, in this order:
 | 2 | 3 — Spec as tests | Differential tests for every namespace case, marked `xfail(strict=True)` with a reason | Tests only, no production code; 0001 flags it for the closest review | Done: `tests/test_spec_column_identity.py` |
 | 3 | 4 — Column IDs | Output-column list with ids in `DataFrame`, propagated as Spark's analyzer does; internal names defined but not yet stored in the plan ([0004](0004-identity-before-internal-names.md)) | Must change no observable behavior, which is only checkable in isolation | Done |
 | 4 | 5a — `Column` class | The new deferred-resolution `Column`, with the fallback that resolves plain names as today | 0001 requires one review of this class before the mechanical migration | Done: `Column` and `DataFrame._reference`; `F.col` and `F.when` moved with it |
-| 5 | 5b — Migrate `functions.py` | Move `functions.py` onto the new `Column` | Largest module; suite green before the next one starts | Next |
-| 6 | 5b — Migrate `window.py` | Move `window.py` onto the new `Column` | One module per PR shows exactly where a break came from | Planned |
+| 5 | 5b — Migrate `functions.py` | Move `functions.py` onto the new `Column` | Largest module; suite green before the next one starts | Done: `_agg` sources and window-function arguments stay polars expressions until PRs 6 and 7; `F.expr` stays one by design |
+| 6 | 5b — Migrate `window.py` | Move `window.py` onto the new `Column` | One module per PR shows exactly where a break came from | Next |
 | 7 | 5b — Migrate `group.py` | Move `group.py` onto the new `Column` | Same | Planned |
 | 8+ | 6 — Features | One PR each: qualifiers, fresh IDs for self-joins, Column-condition joins, case-insensitive lookup | Each turns some stage-3 `xfail`s into passes; remove those markers in the same PR | Planned |
 

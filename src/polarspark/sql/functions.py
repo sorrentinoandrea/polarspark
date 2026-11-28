@@ -9,6 +9,13 @@ Spark-fidelity shims worth knowing about:
 - Java date-format patterns are translated to chrono; unknown tokens raise.
 - round() is HALF_UP like Spark, not banker's rounding.
 - Python UDFs run row-wise via map_elements: correct but slow — they emit a warning.
+
+Each function returns a computed Column (column.py): its polars expression is
+built when an operation resolves the arguments against its frame. Strings in
+argument positions are column names, except where PySpark takes a literal
+`str` (instr's and locate's substr, for one). Arguments that are not columns
+(formats, patterns, counts) are checked and translated when the function is
+called, so errors and the session timezone are as before resolution was deferred.
 """
 
 from __future__ import annotations
@@ -25,13 +32,22 @@ import polars as pl
 
 from polarspark.errors import unsupported
 from polarspark.sql.column import (
-    Column, case_column, check_java_regex, col_or_lit, lit_expr, lit_sql, ref_column, sql_of,
+    Column, case_column, check_java_regex, col_or_lit, column_arg, computed_column, lit_sql,
+    operand, ref_column, sql_of,
 )
 from polarspark.sql import types as T
 
 
+def _fn(build: Callable[..., pl.Expr], *args: Any, **fields: Any) -> Column:
+    """The column build(*args) once its arguments are resolved; strings among
+    `args` are column names. `fields` are Column's constructor arguments."""
+    return computed_column(build, *(column_arg(a) for a in args), **fields)
+
+
 def _c(v: Any) -> pl.Expr:
-    """Spark rule for F.* arguments: strings are column names."""
+    """An argument as a finished polars expression (strings are column names).
+    Only for the markers window.py and group.py still read as polars
+    expressions: `_agg` sources and window-function arguments."""
     return col_or_lit(v)
 
 
@@ -59,6 +75,8 @@ def when(condition: Column, value: Any) -> Column:
 
 
 def expr(sql: str) -> Column:
+    # A finished expression: polars parses the SQL, so its column references
+    # stay plain names (the fallback) instead of being resolved by polarspark.
     try:
         return Column(pl.sql_expr(sql))
     except Exception as e:  # noqa: BLE001 — always re-raise as loud unsupported
@@ -67,41 +85,39 @@ def expr(sql: str) -> Column:
 
 
 def coalesce(*cols: Any) -> Column:
-    return Column(pl.coalesce([_c(c) for c in cols]))
+    return _fn(lambda *es: pl.coalesce(list(es)), *cols)
 
 
 def isnull(c: Any) -> Column:
-    return Column(_c(c).is_null())
+    return _fn(lambda e: e.is_null(), c)
 
 
 def isnan(c: Any) -> Column:
-    return Column(_c(c).is_nan().fill_null(False))
+    return _fn(lambda e: e.is_nan().fill_null(False), c)
 
 
 def nanvl(c1: Any, c2: Any) -> Column:
-    e1 = _c(c1)
-    return Column(pl.when(e1.is_nan().fill_null(False)).then(_c(c2)).otherwise(e1))
+    return _fn(lambda a, b: pl.when(a.is_nan().fill_null(False)).then(b).otherwise(a), c1, c2)
 
 
 def nvl(c1: Any, c2: Any) -> Column:
-    return Column(pl.coalesce([_c(c1), _c(c2)]))
+    return _fn(lambda a, b: pl.coalesce([a, b]), c1, c2)
 
 
 ifnull = nvl
 
 
 def nullif(c1: Any, c2: Any) -> Column:
-    e1 = _c(c1)
-    return Column(pl.when(e1 == _c(c2)).then(pl.lit(None)).otherwise(e1))
+    return _fn(lambda a, b: pl.when(a == b).then(pl.lit(None)).otherwise(a), c1, c2)
 
 
 def greatest(*cols: Any) -> Column:
     # Spark: NULL only if all inputs NULL; max_horizontal skips nulls — matches
-    return Column(pl.max_horizontal([_c(c) for c in cols]))
+    return _fn(lambda *es: pl.max_horizontal(list(es)), *cols)
 
 
 def least(*cols: Any) -> Column:
-    return Column(pl.min_horizontal([_c(c) for c in cols]))
+    return _fn(lambda *es: pl.min_horizontal(list(es)), *cols)
 
 
 def broadcast(df):
@@ -124,44 +140,45 @@ def input_file_name() -> Column:
 # --- math -----------------------------------------------------------------------
 
 def abs(c: Any) -> Column:  # noqa: A001 — pyspark shadows the builtin too
-    return Column(_c(c).abs())
+    return _fn(lambda e: e.abs(), c)
 
 
 def sqrt(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).sqrt())
+    return _fn(lambda e: e.cast(pl.Float64).sqrt(), c)
 
 
 def cbrt(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).sign() * _c(c).cast(pl.Float64).abs() ** (1.0 / 3.0))
+    return _fn(lambda e: e.cast(pl.Float64).sign() * e.cast(pl.Float64).abs() ** (1.0 / 3.0), c)
 
 
 def exp(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).exp())
+    return _fn(lambda e: e.cast(pl.Float64).exp(), c)
 
 
 def log(arg1: Any, arg2: Any = None) -> Column:
     if arg2 is None:
-        return Column(_c(arg1).cast(pl.Float64).log())
-    return Column(_c(arg2).cast(pl.Float64).log(float(arg1)))
+        return _fn(lambda e: e.cast(pl.Float64).log(), arg1)
+    base = float(arg1)
+    return _fn(lambda e: e.cast(pl.Float64).log(base), arg2)
 
 
 ln = lambda c: log(c)  # noqa: E731
 
 
 def log10(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).log10())
+    return _fn(lambda e: e.cast(pl.Float64).log10(), c)
 
 
 def log2(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).log(2.0))
+    return _fn(lambda e: e.cast(pl.Float64).log(2.0), c)
 
 
 def log1p(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).log1p())
+    return _fn(lambda e: e.cast(pl.Float64).log1p(), c)
 
 
 def pow(c1: Any, c2: Any) -> Column:  # noqa: A001
-    return Column(_c(c1).cast(pl.Float64) ** _c(c2).cast(pl.Float64))
+    return _fn(lambda a, b: a.cast(pl.Float64) ** b.cast(pl.Float64), c1, c2)
 
 
 power = pow
@@ -175,65 +192,67 @@ def _half_up_round(e: pl.Expr, scale: int) -> pl.Expr:
 
 
 def round(c: Any, scale: int = 0) -> Column:  # noqa: A001
-    e = _c(c)
-    return Column(
-        pl.when(e.is_not_null()).then(_half_up_round(e, scale)).otherwise(pl.lit(None))
-    )
+    return _fn(lambda e: pl.when(e.is_not_null()).then(_half_up_round(e, scale))
+               .otherwise(pl.lit(None)), c)
 
 
 bround = None  # assigned below to keep banker's rounding explicit
 
 
 def _bround(c: Any, scale: int = 0) -> Column:
-    return Column(_c(c).cast(pl.Float64).round(scale))
+    return _fn(lambda e: e.cast(pl.Float64).round(scale), c)
 
 
 bround = _bround
 
 
 def ceil(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).ceil().cast(pl.Int64))
+    return _fn(lambda e: e.cast(pl.Float64).ceil().cast(pl.Int64), c)
 
 
 ceiling = ceil
 
 
 def floor(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).floor().cast(pl.Int64))
+    return _fn(lambda e: e.cast(pl.Float64).floor().cast(pl.Int64), c)
 
 
 def signum(c: Any) -> Column:
-    return Column(_c(c).sign().cast(pl.Float64))
+    return _fn(lambda e: e.sign().cast(pl.Float64), c)
 
 
 sign = signum
 
 
-def sin(c): return Column(_c(c).cast(pl.Float64).sin())         # noqa: E704
-def cos(c): return Column(_c(c).cast(pl.Float64).cos())         # noqa: E704
-def tan(c): return Column(_c(c).cast(pl.Float64).tan())         # noqa: E704
-def asin(c): return Column(_c(c).cast(pl.Float64).arcsin())     # noqa: E704
-def acos(c): return Column(_c(c).cast(pl.Float64).arccos())     # noqa: E704
-def atan(c): return Column(_c(c).cast(pl.Float64).arctan())     # noqa: E704
-def sinh(c): return Column(_c(c).cast(pl.Float64).sinh())       # noqa: E704
-def cosh(c): return Column(_c(c).cast(pl.Float64).cosh())       # noqa: E704
-def tanh(c): return Column(_c(c).cast(pl.Float64).tanh())       # noqa: E704
+def _float_fn(method: str) -> Callable[[pl.Expr], pl.Expr]:
+    return lambda e: getattr(e.cast(pl.Float64), method)()
+
+
+def sin(c): return _fn(_float_fn("sin"), c)        # noqa: E704
+def cos(c): return _fn(_float_fn("cos"), c)        # noqa: E704
+def tan(c): return _fn(_float_fn("tan"), c)        # noqa: E704
+def asin(c): return _fn(_float_fn("arcsin"), c)    # noqa: E704
+def acos(c): return _fn(_float_fn("arccos"), c)    # noqa: E704
+def atan(c): return _fn(_float_fn("arctan"), c)    # noqa: E704
+def sinh(c): return _fn(_float_fn("sinh"), c)      # noqa: E704
+def cosh(c): return _fn(_float_fn("cosh"), c)      # noqa: E704
+def tanh(c): return _fn(_float_fn("tanh"), c)      # noqa: E704
 
 
 def atan2(y: Any, x: Any) -> Column:
-    return Column(pl.arctan2(_c(y).cast(pl.Float64), _c(x).cast(pl.Float64)))
+    return _fn(lambda a, b: pl.arctan2(a.cast(pl.Float64), b.cast(pl.Float64)), y, x)
 
 
 def degrees(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).degrees())
+    return _fn(_float_fn("degrees"), c)
 
 
 def radians(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).radians())
+    return _fn(_float_fn("radians"), c)
 
 
 def hypot(a: Any, b: Any) -> Column:
-    return Column((_c(a).cast(pl.Float64) ** 2 + _c(b).cast(pl.Float64) ** 2).sqrt())
+    return _fn(lambda x, y: (x.cast(pl.Float64) ** 2 + y.cast(pl.Float64) ** 2).sqrt(), a, b)
 
 
 def rand(seed: int | None = None) -> Column:
@@ -246,11 +265,13 @@ randn = rand
 
 
 def factorial(c: Any) -> Column:
-    e = _c(c).cast(pl.Int64)
-    result = pl.lit(1, dtype=pl.Int64)
-    for i in range(2, 21):
-        result = pl.when(e >= i).then(result * i).otherwise(result)
-    return Column(pl.when(e.is_between(0, 20)).then(result).otherwise(pl.lit(None)))
+    def build(x: pl.Expr) -> pl.Expr:
+        e = x.cast(pl.Int64)
+        result = pl.lit(1, dtype=pl.Int64)
+        for i in range(2, 21):
+            result = pl.when(e >= i).then(result * i).otherwise(result)
+        return pl.when(e.is_between(0, 20)).then(result).otherwise(pl.lit(None))
+    return _fn(build, c)
 
 
 # --- aggregates ------------------------------------------------------------------
@@ -260,256 +281,258 @@ def _null_if_empty(agg: pl.Expr, source: pl.Expr) -> pl.Expr:
     return pl.when(source.count() > 0).then(agg).otherwise(pl.lit(None))
 
 
+# `agg=(op, source)` lets window.py rewrite a running aggregate and group.py
+# pivot one; both still read the source as a finished polars expression.
+
 def sum(c: Any) -> Column:  # noqa: A001
-    e = _c(c)
-    return Column(_null_if_empty(e.sum(), e), agg=("sum", e))
+    return _fn(lambda e: _null_if_empty(e.sum(), e), c, agg=("sum", _c(c)))
 
 
 def sum_distinct(c: Any) -> Column:
-    e = _c(c).drop_nulls().unique()
-    return Column(_null_if_empty(e.sum(), e))
+    def build(x: pl.Expr) -> pl.Expr:
+        e = x.drop_nulls().unique()
+        return _null_if_empty(e.sum(), e)
+    return _fn(build, c)
 
 
 sumDistinct = sum_distinct
 
 
 def avg(c: Any) -> Column:
-    e = _c(c)
-    return Column(e.mean(), agg=("avg", e))
+    return _fn(lambda e: e.mean(), c, agg=("avg", _c(c)))
 
 
 mean = avg
 
 
 def min(c: Any) -> Column:  # noqa: A001
-    e = _c(c)
-    return Column(e.min(), agg=("min", e))
+    return _fn(lambda e: e.min(), c, agg=("min", _c(c)))
 
 
 def max(c: Any) -> Column:  # noqa: A001
-    e = _c(c)
-    return Column(e.max(), agg=("max", e))
+    return _fn(lambda e: e.max(), c, agg=("max", _c(c)))
 
 
 def count(c: Any) -> Column:
     if isinstance(c, str) and c == "*":
         return Column(pl.len().cast(pl.Int64), agg=("count", pl.lit(1)))
-    e = _c(c)
-    return Column(e.count().cast(pl.Int64), agg=("count", e))
+    return _fn(lambda e: e.count().cast(pl.Int64), c, agg=("count", _c(c)))
 
 
 def count_distinct(c: Any, *cols: Any) -> Column:
     if cols:
-        e = pl.struct([_c(c)] + [_c(x) for x in cols])
-        keep = pl.all_horizontal([_c(x).is_not_null() for x in (c, *cols)])
-        return Column(e.filter(keep).n_unique().cast(pl.Int64))
-    return Column(_c(c).drop_nulls().n_unique().cast(pl.Int64))
+        def build(*es: pl.Expr) -> pl.Expr:
+            keep = pl.all_horizontal([e.is_not_null() for e in es])
+            return pl.struct(list(es)).filter(keep).n_unique().cast(pl.Int64)
+        return _fn(build, c, *cols)
+    return _fn(lambda e: e.drop_nulls().n_unique().cast(pl.Int64), c)
 
 
 countDistinct = count_distinct
 
 
 def approx_count_distinct(c: Any, rsd: float | None = None) -> Column:
-    return Column(_c(c).drop_nulls().approx_n_unique().cast(pl.Int64))
+    return _fn(lambda e: e.drop_nulls().approx_n_unique().cast(pl.Int64), c)
 
 
 approxCountDistinct = approx_count_distinct
 
 
 def first(c: Any, ignorenulls: bool = False) -> Column:
-    e = _c(c)
     if ignorenulls:
-        return Column(e.drop_nulls().first())
-    return Column(e.first(), agg=("first", e))
+        return _fn(lambda e: e.drop_nulls().first(), c)
+    return _fn(lambda e: e.first(), c, agg=("first", _c(c)))
 
 
 def last(c: Any, ignorenulls: bool = False) -> Column:
-    e = _c(c)
     if ignorenulls:
-        return Column(e.drop_nulls().last())
-    return Column(e.last(), agg=("last", e))
+        return _fn(lambda e: e.drop_nulls().last(), c)
+    return _fn(lambda e: e.last(), c, agg=("last", _c(c)))
 
 
 def collect_list(c: Any) -> Column:
-    return Column(_c(c).drop_nulls().implode())
+    return _fn(lambda e: e.drop_nulls().implode(), c)
 
 
 array_agg = collect_list
 
 
 def collect_set(c: Any) -> Column:
-    return Column(_c(c).drop_nulls().unique().implode())
+    return _fn(lambda e: e.drop_nulls().unique().implode(), c)
 
 
 def stddev(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).std(ddof=1))
+    return _fn(lambda e: e.cast(pl.Float64).std(ddof=1), c)
 
 
 stddev_samp = std = stddev
 
 
 def stddev_pop(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).std(ddof=0))
+    return _fn(lambda e: e.cast(pl.Float64).std(ddof=0), c)
 
 
 def variance(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).var(ddof=1))
+    return _fn(lambda e: e.cast(pl.Float64).var(ddof=1), c)
 
 
 var_samp = variance
 
 
 def var_pop(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).var(ddof=0))
+    return _fn(lambda e: e.cast(pl.Float64).var(ddof=0), c)
 
 
 def skewness(c: Any) -> Column:
     # Spark uses the population (biased) formula
-    return Column(_c(c).cast(pl.Float64).skew(bias=True))
+    return _fn(lambda e: e.cast(pl.Float64).skew(bias=True), c)
 
 
 def kurtosis(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).kurtosis(fisher=True, bias=True))
+    return _fn(lambda e: e.cast(pl.Float64).kurtosis(fisher=True, bias=True), c)
 
 
 def corr(c1: Any, c2: Any) -> Column:
-    return Column(pl.corr(_c(c1).cast(pl.Float64), _c(c2).cast(pl.Float64)))
+    return _fn(lambda a, b: pl.corr(a.cast(pl.Float64), b.cast(pl.Float64)), c1, c2)
 
 
 def covar_samp(c1: Any, c2: Any) -> Column:
-    return Column(pl.cov(_c(c1).cast(pl.Float64), _c(c2).cast(pl.Float64), ddof=1))
+    return _fn(lambda a, b: pl.cov(a.cast(pl.Float64), b.cast(pl.Float64), ddof=1), c1, c2)
 
 
 def covar_pop(c1: Any, c2: Any) -> Column:
-    return Column(pl.cov(_c(c1).cast(pl.Float64), _c(c2).cast(pl.Float64), ddof=0))
+    return _fn(lambda a, b: pl.cov(a.cast(pl.Float64), b.cast(pl.Float64), ddof=0), c1, c2)
 
 
 def median(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Float64).median())
+    return _fn(lambda e: e.cast(pl.Float64).median(), c)
 
 
 def percentile_approx(c: Any, percentage: float, accuracy: int = 10000) -> Column:
     # Approximate on both engines; values can differ within tolerance
-    return Column(_c(c).cast(pl.Float64).quantile(percentage, interpolation="lower"))
+    return _fn(lambda e: e.cast(pl.Float64).quantile(percentage, interpolation="lower"), c)
 
 
 def product(c: Any) -> Column:
-    return Column(_c(c).product())
+    return _fn(lambda e: e.product(), c)
 
 
 def mode(c: Any) -> Column:
-    return Column(_c(c).drop_nulls().mode().first())
+    return _fn(lambda e: e.drop_nulls().mode().first(), c)
 
 
 def any_value(c: Any, ignoreNulls: bool = False) -> Column:
-    e = _c(c)
-    return Column(e.drop_nulls().first() if ignoreNulls else e.first())
+    return _fn(lambda e: e.drop_nulls().first() if ignoreNulls else e.first(), c)
 
 
 def bool_and(c: Any) -> Column:
-    return Column(_c(c).drop_nulls().all())
+    return _fn(lambda e: e.drop_nulls().all(), c)
 
 
 every = bool_and
 
 
 def bool_or(c: Any) -> Column:
-    return Column(_c(c).drop_nulls().any())
+    return _fn(lambda e: e.drop_nulls().any(), c)
 
 
 some = bool_or
 
 
 def count_if(c: Any) -> Column:
-    e = _c(c)
-    return Column(e.filter(e).count().cast(pl.Int64))
+    return _fn(lambda e: e.filter(e).count().cast(pl.Int64), c)
 
 
 # --- strings -----------------------------------------------------------------------
 
 def upper(c: Any) -> Column:
-    return Column(_c(c).str.to_uppercase())
+    return _fn(lambda e: e.str.to_uppercase(), c)
 
 
 def lower(c: Any) -> Column:
-    return Column(_c(c).str.to_lowercase())
+    return _fn(lambda e: e.str.to_lowercase(), c)
 
 
 def initcap(c: Any) -> Column:
-    return Column(_c(c).str.to_titlecase())
+    return _fn(lambda e: e.str.to_titlecase(), c)
 
 
 def length(c: Any) -> Column:
-    return Column(_c(c).str.len_chars().cast(pl.Int32))
+    return _fn(lambda e: e.str.len_chars().cast(pl.Int32), c)
 
 
 char_length = character_length = length
 
 
 def trim(c: Any) -> Column:
-    return Column(_c(c).str.strip_chars(" "))
+    return _fn(lambda e: e.str.strip_chars(" "), c)
 
 
 def ltrim(c: Any) -> Column:
-    return Column(_c(c).str.strip_chars_start(" "))
+    return _fn(lambda e: e.str.strip_chars_start(" "), c)
 
 
 def rtrim(c: Any) -> Column:
-    return Column(_c(c).str.strip_chars_end(" "))
+    return _fn(lambda e: e.str.strip_chars_end(" "), c)
 
 
 def lpad(c: Any, len: int, pad: str) -> Column:  # noqa: A002
-    e = _c(c)
     if pad == "":
-        return Column(e.str.slice(0, len))
+        return _fn(lambda e: e.str.slice(0, len), c)
     if _b.len(pad) > 1:
         unsupported("lpad with multi-character pad string")
-    return Column(e.str.pad_start(len, pad).str.slice(0, len))
+    return _fn(lambda e: e.str.pad_start(len, pad).str.slice(0, len), c)
 
 
 def rpad(c: Any, len: int, pad: str) -> Column:  # noqa: A002
-    e = _c(c)
     if pad == "":
-        return Column(e.str.slice(0, len))
+        return _fn(lambda e: e.str.slice(0, len), c)
     if _b.len(pad) > 1:
         unsupported("rpad with multi-character pad string")
-    return Column(e.str.pad_end(len, pad).str.slice(0, len))
+    return _fn(lambda e: e.str.pad_end(len, pad).str.slice(0, len), c)
 
 
 def concat(*cols: Any) -> Column:
     # Spark concat: NULL if any argument is NULL. Also works on arrays — string case here.
-    return Column(pl.concat_str([_c(c) for c in cols], ignore_nulls=False))
+    return _fn(lambda *es: pl.concat_str(list(es), ignore_nulls=False), *cols)
 
 
 def concat_ws(sep: str, *cols: Any) -> Column:
-    return Column(pl.concat_str([_c(c) for c in cols], separator=sep, ignore_nulls=True))
+    return _fn(lambda *es: pl.concat_str(list(es), separator=sep, ignore_nulls=True), *cols)
 
 
 def format_string(fmt: str, *cols: Any) -> Column:
     # printf-style; map %s/%d/%f family through pl.format is not enough — use struct+map
     if re.search(r"%[^sdf%]", fmt):
         unsupported(f"format_string format {fmt!r}", "only %s %d %f are supported")
-    parts, args = [], list(cols)
-    pieces = re.split(r"(%[sdf])", fmt)
-    exprs: list[pl.Expr | str] = []
-    for piece in pieces:
-        if piece in ("%s", "%d", "%f"):
-            e = _c(args.pop(0))
-            if piece == "%d":
-                e = e.cast(pl.Int64)
-            elif piece == "%f":
-                e = e.cast(pl.Float64).round(6).cast(pl.String)
-            exprs.append(e)
-        elif piece:
-            exprs.append(pl.lit(piece.replace("%%", "%")))
-    return Column(pl.concat_str(exprs, ignore_nulls=False))
+    pieces = [p for p in re.split(r"(%[sdf])", fmt) if p]
+    used = [p for p in pieces if p in ("%s", "%d", "%f")]
+    if _b.len(used) > _b.len(cols):
+        raise IndexError(f"format_string: {fmt!r} needs {_b.len(used)} arguments, "
+                         f"got {_b.len(cols)}")
+
+    def build(*es: pl.Expr) -> pl.Expr:
+        args, exprs = iter(es), []
+        for piece in pieces:
+            if piece in ("%s", "%d", "%f"):
+                e = next(args)
+                if piece == "%d":
+                    e = e.cast(pl.Int64)
+                elif piece == "%f":
+                    e = e.cast(pl.Float64).round(6).cast(pl.String)
+                exprs.append(e)
+            else:
+                exprs.append(pl.lit(piece.replace("%%", "%")))
+        return pl.concat_str(exprs, ignore_nulls=False)
+
+    return _fn(build, *cols[: _b.len(used)])
 
 
 def split(c: Any, pattern: str, limit: int = -1) -> Column:
     if limit != -1:
         unsupported("split with limit", "only limit=-1 is supported")
     if not set(pattern) & set(".[](){}*+?^$|\\"):
-        return Column(_c(c).str.split(pattern))
+        return _fn(lambda e: e.str.split(pattern), c)
     check_java_regex(pattern)
     unsupported(f"split by regex {pattern!r}", "polars str.split is literal-only; "
                                               "use a literal separator")
@@ -519,17 +542,19 @@ def split(c: Any, pattern: str, limit: int = -1) -> Column:
 def regexp_replace(c: Any, pattern: str, replacement: str) -> Column:
     # Java $1 group refs -> Rust ${1}
     rust_repl = re.sub(r"\$(\d+)", r"${\1}", replacement)
-    return Column(_c(c).str.replace_all(check_java_regex(pattern), rust_repl))
+    regex = check_java_regex(pattern)
+    return _fn(lambda e: e.str.replace_all(regex, rust_repl), c)
 
 
 def regexp_extract(c: Any, pattern: str, idx: int) -> Column:
     # Spark returns "" when there is no match (not NULL)
-    return Column(_c(c).str.extract(check_java_regex(pattern), idx).fill_null(""))
+    regex = check_java_regex(pattern)
+    return _fn(lambda e: e.str.extract(regex, idx).fill_null(""), c)
 
 
 def substring(c: Any, pos: int, len: int) -> Column:  # noqa: A002
     from polarspark.sql.column import _spark_substring
-    return Column(_spark_substring(_c(c), pos, len))
+    return _fn(lambda e: _spark_substring(e, pos, len), c)
 
 
 def _string_locate(substr: pl.Expr, s: pl.Expr, start: pl.Expr) -> pl.Expr:
@@ -552,37 +577,41 @@ def _string_locate(substr: pl.Expr, s: pl.Expr, start: pl.Expr) -> pl.Expr:
 
 
 def instr(c: Any, substr: str) -> Column:
-    return Column(_string_locate(lit_expr(substr), _c(c), pl.lit(1)))
+    return computed_column(lambda s, sub: _string_locate(sub, s, pl.lit(1)),
+                           column_arg(c), operand(substr))
 
 
 def locate(substr: str, c: Any, pos: int = 1) -> Column:
-    return Column(_string_locate(lit_expr(substr), _c(c), lit_expr(pos)))
+    return computed_column(_string_locate, operand(substr), column_arg(c), operand(pos))
 
 
 def position(substr: Any, c: Any, start: Any = None) -> Column:
     # unlike instr and locate, every argument is a column or a column name
-    return Column(_string_locate(_c(substr), _c(c), pl.lit(1) if start is None else _c(start)))
+    return _fn(_string_locate, substr, c, 1 if start is None else start)
 
 
 def translate(c: Any, matching: str, replace: str) -> Column:
-    e = _c(c)
-    for i, ch in enumerate(matching):
-        target = replace[i] if i < _b.len(replace) else ""
-        e = e.str.replace_all(ch, target, literal=True)
-    return Column(e)
+    def build(e: pl.Expr) -> pl.Expr:
+        for i, ch in enumerate(matching):
+            target = replace[i] if i < _b.len(replace) else ""
+            e = e.str.replace_all(ch, target, literal=True)
+        return e
+    return _fn(build, c)
 
 
 def repeat(c: Any, n: int) -> Column:
-    return Column(pl.concat_str([_c(c)] * n) if n > 0 else pl.lit(""))
+    if n <= 0:
+        return Column(pl.lit(""))
+    return _fn(lambda e: pl.concat_str([e] * n), c)
 
 
 def reverse(c: Any) -> Column:
-    return Column(_c(c).str.reverse())
+    return _fn(lambda e: e.str.reverse(), c)
 
 
 def ascii(c: Any) -> Column:  # noqa: A001
-    return Column(_c(c).str.slice(0, 1).cast(pl.Binary).bin.encode("hex")
-                  .str.to_integer(base=16, strict=False).cast(pl.Int32))
+    return _fn(lambda e: e.str.slice(0, 1).cast(pl.Binary).bin.encode("hex")
+               .str.to_integer(base=16, strict=False).cast(pl.Int32), c)
 
 
 def ltrim_ws(c):  # helper parity, not part of pyspark
@@ -593,47 +622,46 @@ def ltrim_ws(c):  # helper parity, not part of pyspark
 # same name, which take a literal.
 
 def startswith(c: Any, prefix: Any) -> Column:
-    return Column(_c(c).str.starts_with(_c(prefix)))
+    return _fn(lambda e, p: e.str.starts_with(p), c, prefix)
 
 
 def endswith(c: Any, suffix: Any) -> Column:
-    return Column(_c(c).str.ends_with(_c(suffix)))
+    return _fn(lambda e, s: e.str.ends_with(s), c, suffix)
 
 
 def contains(c: Any, inner: Any) -> Column:
-    return Column(_c(c).str.contains(_c(inner), literal=True))
+    return _fn(lambda e, i: e.str.contains(i, literal=True), c, inner)
 
 
 # left and right: n is a column, a column name or an int; '' when n <= 0
 
 def left(c: Any, n: Any) -> Column:
-    count = _c(n)
-    return Column(pl.when(count.is_not_null())
-                  .then(_c(c).str.slice(0, count.clip(lower_bound=0))))
+    return _fn(lambda e, k: pl.when(k.is_not_null()).then(e.str.slice(0, k.clip(lower_bound=0))),
+               c, n)
 
 
 def right(c: Any, n: Any) -> Column:
-    return Column(_c(c).str.tail(_c(n).clip(lower_bound=0)))
+    return _fn(lambda e, k: e.str.tail(k.clip(lower_bound=0)), c, n)
 
 
 def octet_length(c: Any) -> Column:
-    return Column(_c(c).str.len_bytes().cast(pl.Int32))
+    return _fn(lambda e: e.str.len_bytes().cast(pl.Int32), c)
 
 
 def bit_length(c: Any) -> Column:
-    return Column((_c(c).str.len_bytes() * 8).cast(pl.Int32))
+    return _fn(lambda e: (e.str.len_bytes() * 8).cast(pl.Int32), c)
 
 
 def base64(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Binary).bin.encode("base64"))
+    return _fn(lambda e: e.cast(pl.Binary).bin.encode("base64"), c)
 
 
 def unbase64(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Binary).bin.decode("base64"))
+    return _fn(lambda e: e.cast(pl.Binary).bin.decode("base64"), c)
 
 
 def hex(c: Any) -> Column:  # noqa: A001
-    return Column(_c(c).cast(pl.Binary).bin.encode("hex").str.to_uppercase())
+    return _fn(lambda e: e.cast(pl.Binary).bin.encode("hex").str.to_uppercase(), c)
 
 
 def md5(c: Any) -> Column:
@@ -728,32 +756,32 @@ now = current_timestamp
 
 
 def to_date(c: Any, format: str | None = None) -> Column:  # noqa: A002
-    e = _c(c)
-    if format is None:
-        return Column(e.str.to_date("%Y-%m-%d", strict=False))
-    return Column(e.str.to_date(java_datetime_format_to_chrono(format), strict=False))
+    fmt = "%Y-%m-%d" if format is None else java_datetime_format_to_chrono(format)
+    return _fn(lambda e: e.str.to_date(fmt, strict=False), c)
 
 
 def to_timestamp(c: Any, format: str | None = None) -> Column:  # noqa: A002
-    e = _c(c)
-    if format is None:
-        return Column(e.str.to_datetime("%Y-%m-%d %H:%M:%S", strict=False, time_unit="us"))
-    return Column(e.str.to_datetime(java_datetime_format_to_chrono(format), strict=False,
-                                    time_unit="us"))
+    fmt = "%Y-%m-%d %H:%M:%S" if format is None else java_datetime_format_to_chrono(format)
+    return _fn(lambda e: e.str.to_datetime(fmt, strict=False, time_unit="us"), c)
 
 
 def date_format(c: Any, format: str) -> Column:  # noqa: A002
-    return Column(_c(c).dt.to_string(java_datetime_format_to_chrono(format)))
+    fmt = java_datetime_format_to_chrono(format)
+    return _fn(lambda e: e.dt.to_string(fmt), c)
 
 
-def year(c): return Column(_c(c).dt.year().cast(pl.Int32))              # noqa: E704
-def quarter(c): return Column(_c(c).dt.quarter().cast(pl.Int32))        # noqa: E704
-def month(c): return Column(_c(c).dt.month().cast(pl.Int32))            # noqa: E704
-def dayofmonth(c): return Column(_c(c).dt.day().cast(pl.Int32))         # noqa: E704
-def dayofyear(c): return Column(_c(c).dt.ordinal_day().cast(pl.Int32))  # noqa: E704
-def hour(c): return Column(_c(c).dt.hour().cast(pl.Int32))              # noqa: E704
-def minute(c): return Column(_c(c).dt.minute().cast(pl.Int32))          # noqa: E704
-def second(c): return Column(_c(c).dt.second().cast(pl.Int32))          # noqa: E704
+def _int_field(method: str) -> Callable[[pl.Expr], pl.Expr]:
+    return lambda e: getattr(e.dt, method)().cast(pl.Int32)
+
+
+def year(c): return _fn(_int_field("year"), c)                 # noqa: E704
+def quarter(c): return _fn(_int_field("quarter"), c)           # noqa: E704
+def month(c): return _fn(_int_field("month"), c)               # noqa: E704
+def dayofmonth(c): return _fn(_int_field("day"), c)            # noqa: E704
+def dayofyear(c): return _fn(_int_field("ordinal_day"), c)     # noqa: E704
+def hour(c): return _fn(_int_field("hour"), c)                 # noqa: E704
+def minute(c): return _fn(_int_field("minute"), c)             # noqa: E704
+def second(c): return _fn(_int_field("second"), c)             # noqa: E704
 
 
 day = dayofmonth
@@ -761,68 +789,62 @@ day = dayofmonth
 
 def dayofweek(c: Any) -> Column:
     # Spark: Sunday=1..Saturday=7; polars weekday(): Monday=1..Sunday=7
-    return Column((_c(c).dt.weekday() % 7 + 1).cast(pl.Int32))
+    return _fn(lambda e: (e.dt.weekday() % 7 + 1).cast(pl.Int32), c)
 
 
 def weekday(c: Any) -> Column:
     # Spark weekday(): Monday=0..Sunday=6
-    return Column((_c(c).dt.weekday() - 1).cast(pl.Int32))
+    return _fn(lambda e: (e.dt.weekday() - 1).cast(pl.Int32), c)
 
 
 def weekofyear(c: Any) -> Column:
-    return Column(_c(c).dt.week().cast(pl.Int32))
+    return _fn(lambda e: e.dt.week().cast(pl.Int32), c)
 
 
 def date_add(c: Any, days: int | Any) -> Column:
-    d = lit_expr(days) if not isinstance(days, str) else pl.col(days)
-    return Column((_c(c).cast(pl.Date) + pl.duration(days=d)).cast(pl.Date))
+    return _fn(lambda e, d: (e.cast(pl.Date) + pl.duration(days=d)).cast(pl.Date), c, days)
 
 
 dateadd = date_add
 
 
 def date_sub(c: Any, days: int | Any) -> Column:
-    d = lit_expr(days) if not isinstance(days, str) else pl.col(days)
-    return Column((_c(c).cast(pl.Date) - pl.duration(days=d)).cast(pl.Date))
+    return _fn(lambda e, d: (e.cast(pl.Date) - pl.duration(days=d)).cast(pl.Date), c, days)
 
 
 def datediff(end: Any, start: Any) -> Column:
-    return Column((_c(end).cast(pl.Date) - _c(start).cast(pl.Date)).dt.total_days()
-                  .cast(pl.Int32))
+    return _fn(lambda e, s: (e.cast(pl.Date) - s.cast(pl.Date)).dt.total_days().cast(pl.Int32),
+               end, start)
 
 
 date_diff = datediff
 
 
 def add_months(c: Any, n: int) -> Column:
-    return Column(_c(c).cast(pl.Date).dt.offset_by(f"{n}mo"))
+    return _fn(lambda e: e.cast(pl.Date).dt.offset_by(f"{n}mo"), c)
 
 
 def months_between(end: Any, start: Any, roundOff: bool = True) -> Column:
-    e, s = _c(end), _c(start)
-    months = (e.dt.year() - s.dt.year()) * 12 + (e.dt.month().cast(pl.Int32) - s.dt.month().cast(pl.Int32))
-    day_frac = (e.dt.day().cast(pl.Float64) - s.dt.day().cast(pl.Float64)) / 31.0
-    result = months.cast(pl.Float64) + day_frac
-    return Column(_half_up_round(result, 8) if roundOff else result)
+    def build(e: pl.Expr, s: pl.Expr) -> pl.Expr:
+        months = ((e.dt.year() - s.dt.year()) * 12
+                  + (e.dt.month().cast(pl.Int32) - s.dt.month().cast(pl.Int32)))
+        day_frac = (e.dt.day().cast(pl.Float64) - s.dt.day().cast(pl.Float64)) / 31.0
+        result = months.cast(pl.Float64) + day_frac
+        return _half_up_round(result, 8) if roundOff else result
+    return _fn(build, end, start)
 
 
 def last_day(c: Any) -> Column:
-    return Column(_c(c).cast(pl.Date).dt.month_end())
+    return _fn(lambda e: e.cast(pl.Date).dt.month_end(), c)
 
 
 def trunc(c: Any, format: str) -> Column:  # noqa: A002
-    f = format.lower()
-    e = _c(c).cast(pl.Date)
-    if f in ("year", "yyyy", "yy"):
-        return Column(e.dt.truncate("1y"))
-    if f in ("month", "mon", "mm"):
-        return Column(e.dt.truncate("1mo"))
-    if f in ("week",):
-        return Column(e.dt.truncate("1w"))
-    if f in ("quarter",):
-        return Column(e.dt.truncate("1q"))
-    unsupported(f"trunc format {format!r}")
-    raise AssertionError("unreachable")
+    units = {"year": "1y", "yyyy": "1y", "yy": "1y", "month": "1mo", "mon": "1mo",
+             "mm": "1mo", "week": "1w", "quarter": "1q"}
+    unit = units.get(format.lower())
+    if unit is None:
+        unsupported(f"trunc format {format!r}")
+    return _fn(lambda e: e.cast(pl.Date).dt.truncate(unit), c)
 
 
 def date_trunc(format: str, c: Any) -> Column:  # noqa: A002
@@ -832,7 +854,7 @@ def date_trunc(format: str, c: Any) -> Column:  # noqa: A002
              "hour": "1h", "minute": "1m", "second": "1s"}
     if f not in units:
         unsupported(f"date_trunc format {format!r}")
-    return Column(_c(c).dt.truncate(units[f]))
+    return _fn(lambda e: e.dt.truncate(units[f]), c)
 
 
 def next_day(c: Any, dayOfWeek: str) -> Column:
@@ -840,60 +862,54 @@ def next_day(c: Any, dayOfWeek: str) -> Column:
     target = days.get(dayOfWeek.lower()[:3])
     if target is None:
         unsupported(f"next_day day name {dayOfWeek!r}")
-    e = _c(c).cast(pl.Date)
-    cur = e.dt.weekday()  # Mon=1..Sun=7
-    delta = (target - cur - 1) % 7 + 1
-    return Column(e + pl.duration(days=delta))
+
+    def build(x: pl.Expr) -> pl.Expr:
+        e = x.cast(pl.Date)
+        cur = e.dt.weekday()  # Mon=1..Sun=7
+        delta = (target - cur - 1) % 7 + 1
+        return e + pl.duration(days=delta)
+    return _fn(build, c)
 
 
 def unix_timestamp(c: Any = None, format: str = "yyyy-MM-dd HH:mm:ss") -> Column:  # noqa: A002
     if c is None:
         import time
         return Column(pl.lit(int(time.time()), dtype=pl.Int64))
-    e = _c(c)
+    fmt, tz = java_datetime_format_to_chrono(format), _session_tz()
     # The parsed value is wall-clock time in the session timezone; anchor it
     # there before taking the epoch (DST overlaps resolve to the earlier
     # offset, like java.time)
-    parsed = e.str.to_datetime(java_datetime_format_to_chrono(format), strict=False,
-                               time_unit="us")
-    return Column(
-        parsed.dt.replace_time_zone(_session_tz(), ambiguous="earliest")
-        .dt.epoch("s").cast(pl.Int64)
-    )
+    return _fn(lambda e: e.str.to_datetime(fmt, strict=False, time_unit="us")
+               .dt.replace_time_zone(tz, ambiguous="earliest")
+               .dt.epoch("s").cast(pl.Int64), c)
 
 
 def from_unixtime(c: Any, format: str = "yyyy-MM-dd HH:mm:ss") -> Column:  # noqa: A002
-    wall = (
-        (_c(c).cast(pl.Int64) * 1_000_000).cast(pl.Datetime("us"))
-        .dt.replace_time_zone("UTC")
-        .dt.convert_time_zone(_session_tz())
-        .dt.replace_time_zone(None)
-    )
-    return Column(wall.dt.to_string(java_datetime_format_to_chrono(format)))
+    tz, fmt = _session_tz(), java_datetime_format_to_chrono(format)
+    return _fn(lambda e: (e.cast(pl.Int64) * 1_000_000).cast(pl.Datetime("us"))
+               .dt.replace_time_zone("UTC")
+               .dt.convert_time_zone(tz)
+               .dt.replace_time_zone(None)
+               .dt.to_string(fmt), c)
 
 
 def timestamp_seconds(c: Any) -> Column:
-    return Column(
-        (_c(c).cast(pl.Float64) * 1_000_000).cast(pl.Int64).cast(pl.Datetime("us"))
-        .dt.replace_time_zone("UTC")
-        .dt.convert_time_zone(_session_tz())
-        .dt.replace_time_zone(None)
-    )
+    tz = _session_tz()
+    return _fn(lambda e: (e.cast(pl.Float64) * 1_000_000).cast(pl.Int64).cast(pl.Datetime("us"))
+               .dt.replace_time_zone("UTC")
+               .dt.convert_time_zone(tz)
+               .dt.replace_time_zone(None), c)
 
 
 def to_utc_timestamp(c: Any, tz: str) -> Column:
     # input is a wall time in `tz`; result is the corresponding UTC wall time
-    return Column(
-        _c(c).dt.replace_time_zone(tz, ambiguous="earliest")
-        .dt.convert_time_zone("UTC").dt.replace_time_zone(None)
-    )
+    return _fn(lambda e: e.dt.replace_time_zone(tz, ambiguous="earliest")
+               .dt.convert_time_zone("UTC").dt.replace_time_zone(None), c)
 
 
 def from_utc_timestamp(c: Any, tz: str) -> Column:
-    return Column(
-        _c(c).dt.replace_time_zone("UTC")
-        .dt.convert_time_zone(tz).dt.replace_time_zone(None)
-    )
+    return _fn(lambda e: e.dt.replace_time_zone("UTC")
+               .dt.convert_time_zone(tz).dt.replace_time_zone(None), c)
 
 
 def convert_timezone(sourceTz: Any, targetTz: Any, sourceTs: Any = None) -> Column:
@@ -901,98 +917,95 @@ def convert_timezone(sourceTz: Any, targetTz: Any, sourceTs: Any = None) -> Colu
     if isinstance(src, Column) or isinstance(targetTz, Column):
         unsupported("convert_timezone with Column timezone arguments",
                     "pass plain timezone-name strings")
-    return Column(
-        _c(sourceTs).dt.replace_time_zone(src, ambiguous="earliest")
-        .dt.convert_time_zone(targetTz).dt.replace_time_zone(None)
-    )
+    return _fn(lambda e: e.dt.replace_time_zone(src, ambiguous="earliest")
+               .dt.convert_time_zone(targetTz).dt.replace_time_zone(None), sourceTs)
 
 
 def make_date(y: Any, m: Any, d: Any) -> Column:
-    return Column(pl.date(_c(y), _c(m), _c(d)))
+    return _fn(lambda a, b, c: pl.date(a, b, c), y, m, d)
 
 
 # --- arrays -----------------------------------------------------------------------
 
 def array(*cols: Any) -> Column:
-    return Column(pl.concat_list([_c(c).implode().list.first() if False else _c(c) for c in cols]))
+    return _fn(lambda *es: pl.concat_list(list(es)), *cols)
 
 
 def array_contains(c: Any, value: Any) -> Column:
     # SQL three-valued logic: true if present; NULL if absent but the array
     # contains a NULL (it *might* match); false otherwise
-    e = _c(c)
-    has_null = e.list.eval(pl.element().is_null().any()).list.first()
-    return Column(
-        pl.when(e.is_null()).then(pl.lit(None, dtype=pl.Boolean))
-        .when(e.list.contains(lit_expr(value))).then(pl.lit(True))
-        .when(has_null).then(pl.lit(None, dtype=pl.Boolean))
-        .otherwise(pl.lit(False))
-    )
+    def build(e: pl.Expr, v: pl.Expr) -> pl.Expr:
+        has_null = e.list.eval(pl.element().is_null().any()).list.first()
+        return (
+            pl.when(e.is_null()).then(pl.lit(None, dtype=pl.Boolean))
+            .when(e.list.contains(v)).then(pl.lit(True))
+            .when(has_null).then(pl.lit(None, dtype=pl.Boolean))
+            .otherwise(pl.lit(False))
+        )
+    return computed_column(build, column_arg(c), operand(value))
 
 
 def size(c: Any) -> Column:
     # Spark returns -1 for NULL input (legacy behavior, default config)
-    e = _c(c)
-    return Column(pl.when(e.is_null()).then(pl.lit(-1)).otherwise(e.list.len()).cast(pl.Int32))
+    return _fn(lambda e: pl.when(e.is_null()).then(pl.lit(-1)).otherwise(e.list.len())
+               .cast(pl.Int32), c)
 
 
 array_size = size
 
 
 def sort_array(c: Any, asc: bool = True) -> Column:
-    return Column(_c(c).list.sort(descending=not asc, nulls_last=not asc))
+    return _fn(lambda e: e.list.sort(descending=not asc, nulls_last=not asc), c)
 
 
 def array_sort(c: Any) -> Column:
-    return Column(_c(c).list.sort(nulls_last=True))
+    return _fn(lambda e: e.list.sort(nulls_last=True), c)
 
 
 def array_distinct(c: Any) -> Column:
-    return Column(_c(c).list.unique(maintain_order=True))
+    return _fn(lambda e: e.list.unique(maintain_order=True), c)
 
 
 def array_max(c: Any) -> Column:
-    return Column(_c(c).list.max())
+    return _fn(lambda e: e.list.max(), c)
 
 
 def array_min(c: Any) -> Column:
-    return Column(_c(c).list.min())
+    return _fn(lambda e: e.list.min(), c)
 
 
 def array_join(c: Any, delimiter: str, null_replacement: str | None = None) -> Column:
-    e = _c(c)
     if null_replacement is not None:
-        e = e.list.eval(pl.element().fill_null(null_replacement))
+        elements = pl.element().fill_null(null_replacement)
     else:
-        e = e.list.eval(pl.element().drop_nulls())
-    return Column(e.list.join(delimiter))
+        elements = pl.element().drop_nulls()
+    return _fn(lambda e: e.list.eval(elements).list.join(delimiter), c)
 
 
 def array_union(a: Any, b: Any) -> Column:
-    return Column(pl.concat_list([_c(a), _c(b)]).list.unique(maintain_order=True))
+    return _fn(lambda x, y: pl.concat_list([x, y]).list.unique(maintain_order=True), a, b)
 
 
 def array_intersect(a: Any, b: Any) -> Column:
-    return Column(_c(a).list.set_intersection(_c(b)))
+    return _fn(lambda x, y: x.list.set_intersection(y), a, b)
 
 
 def array_except(a: Any, b: Any) -> Column:
-    return Column(_c(a).list.set_difference(_c(b)))
+    return _fn(lambda x, y: x.list.set_difference(y), a, b)
 
 
 def arrays_overlap(a: Any, b: Any) -> Column:
-    return Column(_c(a).list.set_intersection(_c(b)).list.len() > 0)
+    return _fn(lambda x, y: x.list.set_intersection(y).list.len() > 0, a, b)
 
 
 def array_position(c: Any, value: Any) -> Column:
     # 1-based, 0 if absent (Spark)
-    e = _c(c)
-    idx = e.list.eval(pl.arg_where(pl.element() == value)).list.first()
-    return Column((idx + 1).fill_null(0).cast(pl.Int64))
+    matches = pl.arg_where(pl.element() == value)
+    return _fn(lambda e: (e.list.eval(matches).list.first() + 1).fill_null(0).cast(pl.Int64), c)
 
 
 def array_repeat(c: Any, n: int) -> Column:
-    return Column(pl.concat_list([_c(c)] * n))
+    return _fn(lambda e: pl.concat_list([e] * n), c)
 
 
 def element_at(c: Any, index: int) -> Column:
@@ -1000,28 +1013,28 @@ def element_at(c: Any, index: int) -> Column:
     if index == 0:
         raise ValueError("element_at: SQL array indices start at 1")
     pos = index - 1 if index > 0 else index
-    return Column(_c(c).list.get(pos, null_on_oob=True))
+    return _fn(lambda e: e.list.get(pos, null_on_oob=True), c)
 
 
 def get(c: Any, index: int) -> Column:
-    return Column(_c(c).list.get(index, null_on_oob=True))
+    return _fn(lambda e: e.list.get(index, null_on_oob=True), c)
 
 
 def slice(c: Any, start: int, length: int) -> Column:  # noqa: A001
     pos = start - 1 if start > 0 else start
-    return Column(_c(c).list.slice(pos, length))
+    return _fn(lambda e: e.list.slice(pos, length), c)
 
 
 def flatten(c: Any) -> Column:
-    return Column(_c(c).list.eval(pl.element().explode()))
+    return _fn(lambda e: e.list.eval(pl.element().explode()), c)
 
 
 def explode(c: Any) -> Column:
-    return Column(_c(c), explode="explode")
+    return _fn(lambda e: e, c, explode="explode")
 
 
 def explode_outer(c: Any) -> Column:
-    return Column(_c(c), explode="explode_outer")
+    return _fn(lambda e: e, c, explode="explode_outer")
 
 
 def posexplode(c: Any) -> Column:
@@ -1030,19 +1043,19 @@ def posexplode(c: Any) -> Column:
 
 
 def sequence(start: Any, stop: Any, step: Any = None) -> Column:
-    return Column(pl.int_ranges(_c(start), _c(stop) + 1,
-                                _c(step) if step is not None else 1, dtype=pl.Int64))
+    if step is None:
+        return _fn(lambda a, b: pl.int_ranges(a, b + 1, 1, dtype=pl.Int64), start, stop)
+    return _fn(lambda a, b, s: pl.int_ranges(a, b + 1, s, dtype=pl.Int64), start, stop, step)
 
 
 def array_remove(c: Any, element: Any) -> Column:
     # Spark: removes elements equal to `element`; NULL elements are kept
-    return Column(_c(c).list.eval(
-        pl.element().filter(~pl.element().eq_missing(element))
-    ))
+    kept = pl.element().filter(~pl.element().eq_missing(element))
+    return _fn(lambda e: e.list.eval(kept), c)
 
 
 def array_compact(c: Any) -> Column:
-    return Column(_c(c).list.drop_nulls())
+    return _fn(lambda e: e.list.drop_nulls(), c)
 
 
 # --- higher-order functions (lambdas over array elements) ------------------------
@@ -1055,38 +1068,39 @@ def _lambda_body(f: Callable) -> Column:
     return f(Column(pl.element(), sql=_LAMBDA_VAR))
 
 
-def _hof(name: str, c: Any, body: Column, raw: pl.Expr) -> Column:
-    return Column(raw, sql=f"{name}({sql_of(c)}, lambdafunction({body._sql_text()}, {_LAMBDA_VAR}))")
+def _hof(name: str, c: Any, f: Callable,
+         build: Callable[[pl.Expr, pl.Expr], pl.Expr]) -> Column:
+    """A higher-order function: build(array, body), the lambda's body resolved
+    like any other input."""
+    body = _lambda_body(f)
+    return _fn(build, c, body,
+               sql=f"{name}({sql_of(c)}, lambdafunction({body._sql_text()}, {_LAMBDA_VAR}))")
 
 
 def transform(c: Any, f: Callable) -> Column:
     """F.transform(col, lambda x: ...) -> polars list.eval."""
-    body = _lambda_body(f)
-    return _hof("transform", c, body, _c(c).list.eval(body.expr))
+    return _hof("transform", c, f, lambda e, body: e.list.eval(body))
 
 
 def filter(c: Any, f: Callable) -> Column:  # noqa: A001
-    body = _lambda_body(f)
-    return _hof("filter", c, body, _c(c).list.eval(pl.element().filter(body.expr)))
+    return _hof("filter", c, f, lambda e, body: e.list.eval(pl.element().filter(body)))
 
 
 def exists(c: Any, f: Callable) -> Column:
-    body = _lambda_body(f)
     # ignore_nulls=False = Kleene logic, matching Spark's three-valued EXISTS
-    return _hof("exists", c, body,
-                _c(c).list.eval(body.expr.any(ignore_nulls=False)).list.first())
+    return _hof("exists", c, f,
+                lambda e, body: e.list.eval(body.any(ignore_nulls=False)).list.first())
 
 
 def forall(c: Any, f: Callable) -> Column:
-    body = _lambda_body(f)
-    return _hof("forall", c, body,
-                _c(c).list.eval(body.expr.all(ignore_nulls=False)).list.first())
+    return _hof("forall", c, f,
+                lambda e, body: e.list.eval(body.all(ignore_nulls=False)).list.first())
 
 
 # --- structs ----------------------------------------------------------------------
 
 def struct(*cols: Any) -> Column:
-    return Column(pl.struct([_c(c) for c in cols]))
+    return _fn(lambda *es: pl.struct(list(es)), *cols)
 
 
 def create_map(*cols: Any) -> Column:
@@ -1164,16 +1178,13 @@ def udf(f: Callable | None = None, returnType: Any = None):
                 "map_elements — 10-100x slower than native expressions",
                 stacklevel=2,
             )
-            exprs = [_c(c) for c in cols]
             sql = _udf_sql(fn, cols)
-            if _b.len(exprs) == 1:
-                return Column(exprs[0].map_elements(fn, return_dtype=rt.to_polars()), sql=sql)
-            return Column(
-                pl.struct(exprs).map_elements(
-                    lambda row: fn(*row.values()), return_dtype=rt.to_polars()
-                ),
-                sql=sql,
-            )
+            if _b.len(cols) == 1:
+                return _fn(lambda e: e.map_elements(fn, return_dtype=rt.to_polars()),
+                           cols[0], sql=sql)
+            return _fn(lambda *es: pl.struct(list(es)).map_elements(
+                lambda row: fn(*row.values()), return_dtype=rt.to_polars()
+            ), *cols, sql=sql)
 
         return call
 
@@ -1189,19 +1200,19 @@ def pandas_udf(f: Callable | None = None, returnType: Any = None, functionType: 
         rt = returnType or T.StringType()
 
         def call(*cols: Any) -> Column:
-            exprs = [_c(c) for c in cols]
-
             def run(s: pl.Series) -> pl.Series:
-                if _b.len(exprs) == 1:
+                if _b.len(cols) == 1:
                     out = fn(s.to_pandas())
                 else:
                     frame = s.struct.unnest().to_pandas()
                     out = fn(*(frame[c] for c in frame.columns))
                 return pl.from_pandas(out)
 
-            src = exprs[0] if _b.len(exprs) == 1 else pl.struct(exprs)
-            return Column(src.map_batches(run, return_dtype=rt.to_polars()),
-                          sql=_udf_sql(fn, cols))
+            def build(*es: pl.Expr) -> pl.Expr:
+                src = es[0] if _b.len(es) == 1 else pl.struct(list(es))
+                return src.map_batches(run, return_dtype=rt.to_polars())
+
+            return _fn(build, *cols, sql=_udf_sql(fn, cols))
 
         return call
 

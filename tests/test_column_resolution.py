@@ -58,15 +58,27 @@ def test_bound_references_after_a_join(check):
 
 # --- trees ------------------------------------------------------------------------------------
 
-def test_function_results_and_column_operators_combine(check):
-    # F.* functions still build finished polars expressions from .expr (the
-    # fallback); Column operators defer. Each kind can be the other's input.
+def test_function_arguments_resolve_against_the_frame(ps):
+    from polarspark.sql import functions as F
+
+    df = _df(ps)
+    bound = ref_column("taken_as", df._cols[1].id)  # df's column k, by id only
+    assert F.upper(bound)._resolve(df).meta.eq(pl.col("k").str.to_uppercase())
+    assert F.concat_ws("-", bound, "k")._resolve(df).meta.eq(
+        pl.concat_str([pl.col("k"), pl.col("k")], separator="-", ignore_nulls=True))
+
+
+def test_functions_operators_and_finished_expressions_combine(check):
+    # F.expr stays a finished polars expression (polars parses the SQL); F.*
+    # functions and Column operators defer. Each kind can be the other's input.
     def build(s, F, W):
         df = _df(s)
         return df.select(
             (F.abs(df.v + 1) * df["id"]).alias("x"),
             F.when(F.abs("v") > 1, df.k).when(df.id == 2, "two").alias("w"),
             (F.coalesce(df.v, F.lit(0.0)) - F.col("id")).between(0, F.col("v")).alias("b"),
+            (F.expr("id + 1") * F.sqrt(df.v)).alias("e"),
+            F.upper(F.expr("k")).alias("u"),
         )
     check(build)
 
