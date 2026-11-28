@@ -3,11 +3,16 @@
 Everything stays lazy until an action (collect/show/count/toPandas/write).
 Window-marked and explode-marked Columns are resolved here because they need
 frame-level rewrites (a sort, or a row-multiplying explode).
+
+Column identity (ADR 0001, ADR 0004): every output column has an id, kept
+while the column passes through an operation unchanged and replaced when an
+operation computes, aliases or renames it, following Spark's analyzer.
 """
 
 from __future__ import annotations
 
-from typing import Any, Iterable
+import itertools
+from typing import Any, Iterable, NamedTuple
 
 import polars as pl
 
@@ -25,11 +30,102 @@ _JOIN_HOW = {
     "anti": "anti", "leftanti": "anti", "left_anti": "anti", "cross": "cross",
 }
 
+_ids = itertools.count(1)
+
+# Tests turn this on (tests/conftest.py) to check every DataFrame as it is built.
+_CHECK_INVARIANTS = False
+
+
+class _Col(NamedTuple):
+    """One output column: its identity and the name Spark shows for it."""
+
+    id: int
+    name: str
+
+    @property
+    def internal(self) -> str:
+        return f"{self.name}#{self.id}"
+
+
+def _fresh(name: str) -> _Col:
+    return _Col(next(_ids), name)
+
+
+def _output_names(exprs: list[pl.Expr]) -> list[str] | None:
+    """Output names known without resolving the plan, or None when they are not."""
+    if any(e.meta.has_multiple_outputs() for e in exprs):
+        return None
+    names = [e.meta.output_name(raise_if_undetermined=False) for e in exprs]
+    return None if None in names else names
+
+
+def _check_invariants(df: "DataFrame") -> None:
+    try:
+        names = df._plan.collect_schema().names()
+    except Exception:  # noqa: BLE001  an invalid plan fails at its action, as in production
+        return
+    tracked = [c.name for c in df._cols]
+    assert names == tracked, f"column list {tracked} does not match the plan's {names}"
+    ids = [c.id for c in df._cols]
+    assert len(set(ids)) == len(ids), f"duplicate column ids in {df._cols}"
+
 
 class DataFrame:
+    """A polars plan plus the identity of each output column.
+
+    `_plan` holds columns under their display names, which are unique while
+    overlapping joins raise (ADR 0004). `_cols` lists the output columns in
+    order. Use `DataFrame(lf, session)` for a new source: every column is new.
+    """
+
     def __init__(self, lf: pl.LazyFrame, session=None):
-        self._lf = lf
+        self._plan = lf
+        self._cols = [_fresh(n) for n in lf.collect_schema().names()]
         self._session = session
+        if _CHECK_INVARIANTS:
+            _check_invariants(self)
+
+    @classmethod
+    def _of(cls, plan: pl.LazyFrame, cols: list[_Col], session) -> "DataFrame":
+        df = cls.__new__(cls)
+        df._plan, df._cols, df._session = plan, cols, session
+        if _CHECK_INVARIANTS:
+            _check_invariants(df)
+        return df
+
+    def _same_columns(self, plan: pl.LazyFrame) -> "DataFrame":
+        """For row-level operations: every column passes through."""
+        return DataFrame._of(plan, self._cols, self._session)
+
+    def _derive(self, plan: pl.LazyFrame, keep: Iterable[str] = (),
+                names: list[str] | None = None) -> "DataFrame":
+        """Output columns named in `keep` pass through from self; the rest are new.
+
+        Pass `names` (the plan's output names) when the caller knows them: it
+        saves resolving the plan's schema, which costs more the deeper the plan.
+        """
+        by_name = {c.name: c for c in self._cols}
+        keep = set(keep)
+        if names is None:
+            names = plan.collect_schema().names()
+        cols = [by_name[n] if n in keep and n in by_name else _fresh(n) for n in names]
+        return DataFrame._of(plan, cols, self._session)
+
+    def _selected_names(self, exprs: Iterable[pl.Expr]) -> set[str]:
+        """Names of the columns these expressions select unchanged (no alias, no math)."""
+        names: set[str] = set()
+        for e in exprs:
+            if not e.meta.is_column_selection(allow_aliasing=False):
+                continue
+            if e.meta.is_column():
+                names.add(e.meta.output_name())
+            else:  # pl.all(), regex and multi-column selections
+                names.update(self._plan.select(e).collect_schema().names())
+        return names
+
+    def _internal_plan(self) -> pl.LazyFrame:
+        """The plan with every column under its unique internal name (name#id)."""
+        return self._plan.rename({c.name: c.internal for c in self._cols})
 
     # --- column resolution helpers -------------------------------------------
 
@@ -46,7 +142,7 @@ class DataFrame:
         """Resolve window and explode markers; return (rewritten frame, exprs)."""
         from polarspark.sql.window import sort_for_window, window_expr
 
-        lf = self._lf
+        lf = self._plan
         exprs: list[pl.Expr] = []
         for c in cols:
             if c._window is not None:
@@ -85,7 +181,10 @@ class DataFrame:
             flat.extend(c) if isinstance(c, (list, tuple)) else flat.append(c)
         resolved = [self._resolve(c) for c in flat]
         lf, exprs = self._apply_special(resolved)
-        return DataFrame(lf.select(exprs), self._session)
+        plain = [c.expr for c in resolved if c._window is None and c._explode is None]
+        return self._derive(
+            lf.select(exprs), keep=self._selected_names(plain), names=_output_names(exprs)
+        )
 
     def selectExpr(self, *exprs: str) -> "DataFrame":
         from polarspark.sql import functions as F
@@ -94,17 +193,21 @@ class DataFrame:
     def withColumn(self, name: str, col: Column) -> "DataFrame":
         if not isinstance(col, Column):
             raise TypeError("withColumn requires a Column")
+        others = [c.name for c in self._cols if c.name != name]
+        # with_columns replaces a column in place and appends a new one
+        names = self.columns if name in self.columns else self.columns + [name]
         if col._window is not None:
             aliased = col.alias(name)
             lf, exprs = self._apply_special([aliased])
             src = exprs[0].meta.output_name()
             if src != name:
                 lf = lf.rename({src: name})
-            return DataFrame(lf, self._session)
+            return self._derive(lf, keep=others, names=names)
         if col._explode is not None:
             lf, exprs = self._apply_special([col.alias(name)])
-            return DataFrame(lf, self._session)
-        return DataFrame(self._lf.with_columns(col.expr.alias(name)), self._session)
+            return self._derive(lf, keep=others, names=names)
+        plan = self._plan.with_columns(col.expr.alias(name))
+        return self._derive(plan, keep=others, names=names)
 
     def withColumns(self, mapping: dict[str, Column]) -> "DataFrame":
         df = self
@@ -116,7 +219,7 @@ class DataFrame:
         current = self.columns
         if len(names) != len(current):
             raise ValueError(f"toDF: expected {len(current)} names, got {len(names)}")
-        return DataFrame(self._lf.rename(dict(zip(current, names))), self._session)
+        return self._derive(self._plan.rename(dict(zip(current, names))), names=list(names))
 
     def transform(self, func, *args: Any, **kwargs: Any) -> "DataFrame":
         return func(self, *args, **kwargs)
@@ -128,11 +231,11 @@ class DataFrame:
             list(values) if values is not None
             else [c for c in self.columns if c not in ids]
         )
-        return DataFrame(
-            self._lf.unpivot(on=values, index=ids,
-                             variable_name=variableColumnName,
-                             value_name=valueColumnName),
-            self._session,
+        return self._derive(
+            self._plan.unpivot(on=values, index=ids,
+                               variable_name=variableColumnName,
+                               value_name=valueColumnName),
+            keep=ids,
         )
 
     def melt(self, ids: Any, values: Any, variableColumnName: str,
@@ -156,37 +259,41 @@ class DataFrame:
     def withColumnRenamed(self, old: str, new: str) -> "DataFrame":
         if old not in self.columns:
             return self  # Spark silently no-ops
-        return DataFrame(self._lf.rename({old: new}), self._session)
+        return self.withColumnsRenamed({old: new})
 
     def withColumnsRenamed(self, mapping: dict[str, str]) -> "DataFrame":
         present = {k: v for k, v in mapping.items() if k in self.columns}
-        return DataFrame(self._lf.rename(present), self._session)
+        untouched = [n for n in self.columns if n not in present]
+        names = [present.get(n, n) for n in self.columns]
+        return self._derive(self._plan.rename(present), keep=untouched, names=names)
 
     def filter(self, condition: Any) -> "DataFrame":
         if isinstance(condition, str):
             from polarspark.sql import functions as F
             condition = F.expr(condition)
-        return DataFrame(self._lf.filter(condition.expr), self._session)
+        return self._same_columns(self._plan.filter(condition.expr))
 
     where = filter
 
     def drop(self, *cols: Any) -> "DataFrame":
         names = [c if isinstance(c, str) else c.expr.meta.output_name() for c in cols]
-        return DataFrame(self._lf.drop(names, strict=False), self._session)
+        remaining = [n for n in self.columns if n not in names]
+        plan = self._plan.drop(names, strict=False)
+        return self._derive(plan, keep=remaining, names=remaining)
 
     def distinct(self) -> "DataFrame":
-        return DataFrame(self._lf.unique(keep="any"), self._session)
+        return self._same_columns(self._plan.unique(keep="any"))
 
     def dropDuplicates(self, subset: list[str] | None = None) -> "DataFrame":
-        return DataFrame(self._lf.unique(subset=subset, keep="any"), self._session)
+        return self._same_columns(self._plan.unique(subset=subset, keep="any"))
 
     drop_duplicates = dropDuplicates
 
     def limit(self, n: int) -> "DataFrame":
-        return DataFrame(self._lf.limit(n), self._session)
+        return self._same_columns(self._plan.limit(n))
 
     def offset(self, n: int) -> "DataFrame":
-        return DataFrame(self._lf.slice(n, None), self._session)
+        return self._same_columns(self._plan.slice(n, None))
 
     def orderBy(self, *cols: Any, ascending: Any = None) -> "DataFrame":
         by, desc, nl = [], [], []
@@ -206,9 +313,8 @@ class DataFrame:
             by.append(col.expr)
             desc.append(d)
             nl.append(n)
-        return DataFrame(
-            self._lf.sort(by=by, descending=desc, nulls_last=nl, maintain_order=True),
-            self._session,
+        return self._same_columns(
+            self._plan.sort(by=by, descending=desc, nulls_last=nl, maintain_order=True)
         )
 
     sort = orderBy
@@ -230,18 +336,29 @@ class DataFrame:
         keys = [on] if isinstance(on, str) else list(on)
         # Spark's output order: keys as listed in `on`, then the left side's
         # other columns, then the right side's (semi/anti: no right side).
-        out = keys + [c for c in self.columns if c not in keys]
-        if how not in ("semi", "anti"):
+        left_rest = [c for c in self._cols if c.name not in keys]
+        right_rest = [] if how in ("semi", "anti") else [
+            c for c in other._cols if c.name not in keys
+        ]
+        if right_rest:
             self._check_join_overlap(other, keys, "join")
-            out += [c for c in other.columns if c not in keys]
-        return DataFrame(
-            self._lf.join(other._lf, on=keys, how=how, coalesce=True).select(out),
-            self._session,
-        )
+        out = keys + [c.name for c in left_rest + right_rest]
+        plan = self._plan.join(other._plan, on=keys, how=how, coalesce=True).select(out)
+        # The merged key keeps the identity of the side whose value it carries:
+        # the left for inner/left/semi/anti, the right for right joins, neither
+        # for full outer joins (Spark builds a new coalesce(a.k, b.k) column).
+        # A key missing from that side fails when the plan runs, as before.
+        by_name = {} if how == "full" else {
+            c.name: c for c in (other if how == "right" else self)._cols
+        }
+        key_cols = [by_name.get(k) or _fresh(k) for k in keys]
+        return DataFrame._of(plan, key_cols + left_rest + right_rest, self._session)
 
     def crossJoin(self, other: "DataFrame") -> "DataFrame":
         self._check_join_overlap(other, [], "crossJoin")
-        return DataFrame(self._lf.join(other._lf, how="cross"), self._session)
+        return DataFrame._of(
+            self._plan.join(other._plan, how="cross"), self._cols + other._cols, self._session
+        )
 
     def _check_join_overlap(self, other: "DataFrame", keys: list[str], op: str) -> None:
         # Spark keeps both same-named columns; polars would rename the right one
@@ -264,40 +381,37 @@ class DataFrame:
             raise AnalysisException(
                 f"union: column count mismatch ({len(left_cols)} vs {len(right_cols)})"
             )
-        renamed = other._lf.rename(dict(zip(right_cols, left_cols)))
-        return DataFrame(
-            pl.concat([self._lf, renamed], how="vertical_relaxed"), self._session
-        )
+        renamed = other._plan.rename(dict(zip(right_cols, left_cols)))
+        # Spark's union output is the left side's columns
+        return self._same_columns(pl.concat([self._plan, renamed], how="vertical_relaxed"))
 
     unionAll = union
 
     def unionByName(self, other: "DataFrame", allowMissingColumns: bool = False) -> "DataFrame":
         if allowMissingColumns:
-            return DataFrame(
-                pl.concat([self._lf, other._lf], how="diagonal_relaxed"), self._session
+            return self._derive(
+                pl.concat([self._plan, other._plan], how="diagonal_relaxed"),
+                keep=self.columns,
             )
         missing = set(self.columns) ^ set(other.columns)
         if missing:
             raise AnalysisException(f"unionByName: column mismatch: {sorted(missing)}")
-        return DataFrame(
-            pl.concat([self._lf, other._lf.select(self.columns)], how="vertical_relaxed"),
-            self._session,
+        return self._same_columns(
+            pl.concat([self._plan, other._plan.select(self.columns)], how="vertical_relaxed")
         )
 
     def subtract(self, other: "DataFrame") -> "DataFrame":
         cols = self.columns
-        return DataFrame(
-            self._lf.unique(keep="any").join(other._lf, on=cols, how="anti"),
-            self._session,
+        return self._same_columns(
+            self._plan.unique(keep="any").join(other._plan, on=cols, how="anti")
         )
 
     def intersect(self, other: "DataFrame") -> "DataFrame":
         cols = self.columns
-        return DataFrame(
-            self._lf.unique(keep="any").join(
-                other._lf.unique(keep="any"), on=cols, how="semi"
-            ),
-            self._session,
+        return self._same_columns(
+            self._plan.unique(keep="any").join(
+                other._plan.unique(keep="any"), on=cols, how="semi"
+            )
         )
 
     def exceptAll(self, other: "DataFrame") -> "DataFrame":
@@ -319,7 +433,7 @@ class DataFrame:
         if len(cols) == 1 and isinstance(cols[0], dict):
             return GroupedData(self, [pl.lit(1).alias("_g")]).agg(cols[0]).drop("_g")
         aggs = [c.expr for c in cols]
-        return DataFrame(self._lf.select(aggs), self._session)
+        return self._derive(self._plan.select(aggs))
 
     def sample(self, withReplacement: bool | float | None = None,
                fraction: float | None = None, seed: int | None = None) -> "DataFrame":
@@ -327,13 +441,13 @@ class DataFrame:
         if fraction is None:
             withReplacement, fraction = False, withReplacement
         # polars sampling is eager-only: materialize (documented in UNSUPPORTED.md)
-        out = self._lf.collect().sample(
+        out = self._plan.collect().sample(
             fraction=float(fraction), with_replacement=bool(withReplacement), seed=seed
         )
-        return DataFrame(out.lazy(), self._session)
+        return self._same_columns(out.lazy())
 
     def randomSplit(self, weights: list[float], seed: int | None = None) -> list["DataFrame"]:
-        df = self._lf.collect().sample(fraction=1.0, shuffle=True, seed=seed)
+        df = self._plan.collect().sample(fraction=1.0, shuffle=True, seed=seed)
         total = float(sum(weights))
         n = df.height
         out, start = [], 0
@@ -341,7 +455,7 @@ class DataFrame:
         for w in weights:
             acc += w / total
             end = round(n * acc)
-            out.append(DataFrame(df.slice(start, end - start).lazy(), self._session))
+            out.append(self._same_columns(df.slice(start, end - start).lazy()))
             start = end
         return out
 
@@ -357,7 +471,7 @@ class DataFrame:
         return self
 
     def cache(self) -> "DataFrame":
-        return DataFrame(self._lf.cache(), self._session)
+        return self._same_columns(self._plan.cache())
 
     def persist(self, *args: Any) -> "DataFrame":
         return self.cache()
@@ -366,7 +480,7 @@ class DataFrame:
         return self
 
     def checkpoint(self, eager: bool = True) -> "DataFrame":
-        return DataFrame(self._lf.collect().lazy(), self._session)
+        return self._same_columns(self._plan.collect().lazy())
 
     def alias(self, name: str) -> "DataFrame":
         # Only matters for qualified column refs ("a.x"), which we don't support
@@ -376,11 +490,11 @@ class DataFrame:
 
     @property
     def columns(self) -> list[str]:
-        return self._lf.collect_schema().names()
+        return [c.name for c in self._cols]
 
     @property
     def schema(self) -> T.StructType:
-        s = self._lf.collect_schema()
+        s = self._plan.collect_schema()
         return T.StructType(
             [T.StructField(n, T.from_polars(dt)) for n, dt in s.items()]
         )
@@ -413,7 +527,7 @@ class DataFrame:
     # --- actions -----------------------------------------------------------------------
 
     def _collect_df(self) -> pl.DataFrame:
-        return self._lf.collect()
+        return self._plan.collect()
 
     def collect(self) -> list[Row]:
         df = self._collect_df()
@@ -421,7 +535,7 @@ class DataFrame:
         return [Row._make(fields, r) for r in df.rows()]
 
     def count(self) -> int:
-        return self._lf.select(pl.len()).collect().item()
+        return self._plan.select(pl.len()).collect().item()
 
     def first(self) -> Row | None:
         rows = self.limit(1).collect()
@@ -436,7 +550,7 @@ class DataFrame:
         return self.limit(n).collect()
 
     def tail(self, n: int) -> list[Row]:
-        return DataFrame(self._lf.tail(n), self._session).collect()
+        return self._same_columns(self._plan.tail(n)).collect()
 
     def isEmpty(self) -> bool:
         return self.limit(1).count() == 0
@@ -457,16 +571,16 @@ class DataFrame:
     def show(self, n: int = 20, truncate: bool | int = True, vertical: bool = False) -> None:
         if vertical:
             unsupported("show(vertical=True)")
-        df = self._lf.limit(n).collect()
+        df = self._plan.limit(n).collect()
         width = 20 if truncate is True else (int(truncate) if truncate else 0)
         print(_spark_show(df, width))
 
     def explain(self, extended: bool = False, mode: str | None = None) -> None:
-        print(self._lf.explain())
+        print(self._plan.explain())
 
     def describe(self, *cols: str) -> "DataFrame":
         names = list(cols) or [
-            n for n, dt in self._lf.collect_schema().items()
+            n for n, dt in self._plan.collect_schema().items()
             if dt.is_numeric() or dt == pl.String
         ]
         df = self._collect_df()
@@ -487,7 +601,7 @@ class DataFrame:
     def createOrReplaceTempView(self, name: str) -> None:
         if self._session is None:
             raise RuntimeError("DataFrame has no session")
-        self._session._catalog[name] = self._lf
+        self._session._catalog[name] = self._plan
 
     createTempView = createOrReplaceTempView
     createGlobalTempView = createOrReplaceTempView
@@ -531,12 +645,12 @@ class DataFrameStatFunctions:
     def corr(self, col1: str, col2: str, method: str = "pearson") -> float:
         if method != "pearson":
             unsupported(f"stat.corr method {method!r}")
-        return self._df._lf.select(
+        return self._df._plan.select(
             pl.corr(pl.col(col1).cast(pl.Float64), pl.col(col2).cast(pl.Float64))
         ).collect().item()
 
     def cov(self, col1: str, col2: str) -> float:
-        return self._df._lf.select(
+        return self._df._plan.select(
             pl.cov(pl.col(col1).cast(pl.Float64), pl.col(col2).cast(pl.Float64), ddof=1)
         ).collect().item()
 
@@ -544,7 +658,7 @@ class DataFrameStatFunctions:
                        relativeError: float = 0.0) -> list:
         if isinstance(col, (list, tuple)):
             return [self.approxQuantile(c, probabilities, relativeError) for c in col]
-        out = self._df._lf.select(
+        out = self._df._plan.select(
             [pl.col(col).cast(pl.Float64).quantile(p, interpolation="lower").alias(str(i))
              for i, p in enumerate(probabilities)]
         ).collect()
@@ -574,13 +688,13 @@ class DataFrameNaFunctions:
 
     def fill(self, value: Any, subset: Any = None) -> DataFrame:
         df = self._df
-        schema = df._lf.collect_schema()
+        schema = df._plan.collect_schema()
         subset_names = self._subset(subset)
         if isinstance(value, dict):
             exprs = [
                 pl.col(k).fill_null(v) for k, v in value.items() if k in schema.names()
             ]
-            return DataFrame(df._lf.with_columns(exprs), df._session)
+            return _rebuilt(df, exprs)
         # scalar: Spark fills only type-compatible columns
         exprs = []
         for name, dt in schema.items():
@@ -594,7 +708,7 @@ class DataFrameNaFunctions:
             )
             if compatible:
                 exprs.append(pl.col(name).fill_null(value))
-        return DataFrame(df._lf.with_columns(exprs), df._session) if exprs else df
+        return _rebuilt(df, exprs) if exprs else df
 
     def drop(self, how: str = "any", thresh: int | None = None,
              subset: Any = None) -> DataFrame:
@@ -609,11 +723,11 @@ class DataFrameNaFunctions:
             keep = pl.any_horizontal(checks)
         else:
             raise ValueError(f"how must be 'any' or 'all', got {how!r}")
-        return DataFrame(df._lf.filter(keep), df._session)
+        return df._same_columns(df._plan.filter(keep))
 
     def replace(self, to_replace: Any, value: Any = None, subset: Any = None) -> DataFrame:
         df = self._df
-        schema = df._lf.collect_schema()
+        schema = df._plan.collect_schema()
         mapping = to_replace if isinstance(to_replace, dict) else {to_replace: value}
         names = self._subset(subset) or schema.names()
         exprs = []
@@ -625,7 +739,17 @@ class DataFrameNaFunctions:
             }
             if applicable:
                 exprs.append(pl.col(name).replace(applicable))
-        return DataFrame(df._lf.with_columns(exprs), df._session) if exprs else df
+        return _rebuilt(df, exprs) if exprs else df
+
+
+def _rebuilt(df: DataFrame, exprs: list[pl.Expr]) -> DataFrame:
+    """with_columns(exprs): the rewritten columns are new, as in Spark's na.fill/replace."""
+    rewritten = {e.meta.output_name() for e in exprs}
+    return df._derive(
+        df._plan.with_columns(exprs),
+        keep=[n for n in df.columns if n not in rewritten],
+        names=df.columns,
+    )
 
 
 def _replace_compatible(key: Any, dt: pl.DataType) -> bool:

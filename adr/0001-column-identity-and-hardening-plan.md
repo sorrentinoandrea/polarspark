@@ -1,6 +1,6 @@
 # 0001 — Column identity and the adapter hardening plan
 
-- **Status:** Accepted
+- **Status:** Accepted; when internal names are stored in the plan is refined by [0004](0004-identity-before-internal-names.md)
 - **Date:** 2026-11-28
 - **Related:** [0002](0002-adapter-hardening-roadmap.md) (roadmap; this is its active track), [DESIGN.md](../DESIGN.md) §4 (semantic fidelity), [UNSUPPORTED.md](../UNSUPPORTED.md)
 

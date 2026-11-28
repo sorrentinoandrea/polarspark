@@ -26,8 +26,8 @@ own, in this order:
 |---|---|---|---|---|
 | 1 | 2 — Stopgap | Raise `AnalysisException` at join time when non-key columns overlap; update UNSUPPORTED.md §3 | Small; removes today's silent wrong result now instead of after the refactor | Done |
 | 2 | 3 — Spec as tests | Differential tests for every namespace case, marked `xfail(strict=True)` with a reason | Tests only, no production code; 0001 flags it for the closest review | Done: `tests/test_spec_column_identity.py` |
-| 3 | 4 — Column IDs | Output-column list and unique internal names in `DataFrame`; display names restored at actions | Must change no observable behavior, which is only checkable in isolation | Next |
-| 4 | 5a — `Column` class | The new deferred-resolution `Column`, with the fallback that resolves plain names as today | 0001 requires one review of this class before the mechanical migration | Planned |
+| 3 | 4 — Column IDs | Output-column list with ids in `DataFrame`, propagated as Spark's analyzer does; internal names defined but not yet stored in the plan ([0004](0004-identity-before-internal-names.md)) | Must change no observable behavior, which is only checkable in isolation | Done |
+| 4 | 5a — `Column` class | The new deferred-resolution `Column`, with the fallback that resolves plain names as today | 0001 requires one review of this class before the mechanical migration | Next |
 | 5 | 5b — Migrate `functions.py` | Move `functions.py` onto the new `Column` | Largest module; suite green before the next one starts | Planned |
 | 6 | 5b — Migrate `window.py` | Move `window.py` onto the new `Column` | One module per PR shows exactly where a break came from | Planned |
 | 7 | 5b — Migrate `group.py` | Move `group.py` onto the new `Column` | Same | Planned |

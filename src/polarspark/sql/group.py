@@ -23,11 +23,20 @@ class GroupedData:
         self._keys = keys  # list of pl.Expr
 
     def _grouped(self):
-        return self._df._lf.group_by(self._keys, maintain_order=False)
+        return self._df._plan.group_by(self._keys, maintain_order=False)
+
+    def _result(self, aggs: list[pl.Expr]):
+        from polarspark.sql.dataframe import _output_names
+
+        # grouping keys that are bare columns keep their identity; aggregates are new
+        return self._df._derive(
+            self._grouped().agg(aggs),
+            keep=self._df._selected_names(self._keys),
+            names=_output_names(self._keys + aggs),
+        )
 
     def agg(self, *exprs: Any) -> Any:
         from polarspark.sql import functions as F
-        from polarspark.sql.dataframe import DataFrame
 
         if len(exprs) == 1 and isinstance(exprs[0], dict):
             cols = [
@@ -44,24 +53,19 @@ class GroupedData:
             if c._window is not None:
                 raise TypeError("window expressions are not allowed in agg()")
             aggs.append(c.expr)
-        return DataFrame(self._grouped().agg(aggs), self._df._session)
+        return self._result(aggs)
 
     def count(self):
-        from polarspark.sql.dataframe import DataFrame
-        return DataFrame(
-            self._grouped().agg(pl.len().cast(pl.Int64).alias("count")),
-            self._df._session,
-        )
+        return self._result([pl.len().cast(pl.Int64).alias("count")])
 
     def _simple(self, op: str, cols: tuple[str, ...]):
-        from polarspark.sql.dataframe import DataFrame
         names = list(cols) if cols else [
-            n for n, dt in self._df._lf.collect_schema().items() if dt.is_numeric()
+            n for n, dt in self._df._plan.collect_schema().items() if dt.is_numeric()
         ]
         fn = {"avg": pl.Expr.mean, "sum": pl.Expr.sum,
               "min": pl.Expr.min, "max": pl.Expr.max}[op]
         aggs = [fn(pl.col(n)).alias(f"{op}({n})") for n in names]
-        return DataFrame(self._grouped().agg(aggs), self._df._session)
+        return self._result(aggs)
 
     def avg(self, *cols: str):
         return self._simple("avg", cols)
@@ -90,8 +94,6 @@ class PivotedData:
         self._g, self._col, self._values = grouped, pivot_col, values
 
     def agg(self, expr: Column) -> Any:
-        from polarspark.sql.dataframe import DataFrame
-
         op_src = expr._agg
         if op_src is None:
             unsupported("pivot().agg with this expression",
@@ -102,14 +104,14 @@ class PivotedData:
         if values is None:
             # Spark also scans to discover pivot values, then sorts them
             values = (
-                g._df._lf.select(pl.col(self._col).unique().drop_nulls())
+                g._df._plan.select(pl.col(self._col).unique().drop_nulls())
                 .collect().to_series().sort().to_list()
             )
         aggs = []
         for v in values:
             cell = src.filter(pl.col(self._col) == v)
             aggs.append(_pivot_agg(op, cell).alias(str(v)))
-        return DataFrame(g._grouped().agg(aggs), g._df._session)
+        return g._result(aggs)
 
 
 def _pivot_agg(op: str, cell: pl.Expr) -> pl.Expr:

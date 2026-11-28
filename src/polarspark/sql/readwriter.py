@@ -236,7 +236,7 @@ class DataFrameWriter:
         if self._mode == "ignore" and os.path.exists(path):
             return
         _clear(path)
-        _delocalize_timestamps(self._df._lf, self._df._session).sink_parquet(path)
+        _delocalize_timestamps(self._df._plan, self._df._session).sink_parquet(path)
 
     def csv(self, path: str, mode: str | None = None, header: bool | None = None,
             sep: str | None = None, **_: Any) -> None:
@@ -247,7 +247,7 @@ class DataFrameWriter:
             return
         _clear(path)
         o = self._options
-        self._df._lf.sink_csv(
+        self._df._plan.sink_csv(
             path,
             include_header=(header if header is not None else o.get("header") in _TRUE),
             separator=(sep or o.get("sep") or o.get("delimiter") or ","),
@@ -260,7 +260,7 @@ class DataFrameWriter:
         if self._mode == "ignore" and os.path.exists(path):
             return
         _clear(path)
-        self._df._lf.sink_ndjson(path)
+        self._df._plan.sink_ndjson(path)
 
     def save(self, path: str | None = None, format: str | None = None,  # noqa: A002
              mode: str | None = None, **opts: Any) -> None:

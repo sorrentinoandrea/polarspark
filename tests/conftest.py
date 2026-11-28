@@ -4,6 +4,10 @@ import shutil
 import pytest
 
 from polarspark.sql import SparkSession as PolarsSession
+from polarspark.sql import dataframe as _dataframe
+
+# Check every DataFrame the suite builds: its column list must match its plan.
+_dataframe._CHECK_INVARIANTS = True
 
 # Set in CI, where a missing Spark must fail the run instead of skipping every
 # differential test.
