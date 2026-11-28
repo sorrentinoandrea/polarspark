@@ -135,7 +135,7 @@ class DataFrame:
         if isinstance(c, str):
             if c == "*":
                 return Column(pl.all())
-            return Column(pl.col(c))
+            return Column(pl.col(c), sql=c, named=True)
         raise TypeError(f"expected Column or column name, got {type(c).__name__}")
 
     def _apply_special(self, cols: list[Column]) -> tuple[pl.LazyFrame, list[pl.Expr]]:
@@ -153,7 +153,7 @@ class DataFrame:
                 lf = lf.with_columns(we)
                 exprs.append(pl.col(name))
             elif c._explode is not None:
-                e = c.expr
+                e = c._named_expr()
                 name = e.meta.output_name()
                 lf = lf.with_columns(e)
                 if c._explode == "explode":
@@ -170,7 +170,7 @@ class DataFrame:
                 lf = lf.explode(name, empty_as_null=False)
                 exprs.append(pl.col(name))
             else:
-                exprs.append(c.expr)
+                exprs.append(c._named_expr())
         return lf, exprs
 
     # --- transformations --------------------------------------------------------
@@ -424,7 +424,7 @@ class DataFrame:
         flat: list[Any] = []
         for c in cols:
             flat.extend(c) if isinstance(c, (list, tuple)) else flat.append(c)
-        return GroupedData(self, [self._resolve(c).expr for c in flat])
+        return GroupedData(self, [self._resolve(c)._named_expr() for c in flat])
 
     groupby = groupBy
 
@@ -432,7 +432,7 @@ class DataFrame:
         cols = list(exprs)
         if len(cols) == 1 and isinstance(cols[0], dict):
             return GroupedData(self, [pl.lit(1).alias("_g")]).agg(cols[0]).drop("_g")
-        aggs = [c.expr for c in cols]
+        aggs = [c._named_expr() for c in cols]
         return self._derive(self._plan.select(aggs))
 
     def sample(self, withReplacement: bool | float | None = None,
@@ -625,12 +625,12 @@ class DataFrame:
         if name.startswith("_"):
             raise AttributeError(name)
         if name in self.columns:
-            return Column(pl.col(name))
+            return Column(pl.col(name), sql=name, named=True)
         raise AttributeError(f"DataFrame has no attribute or column {name!r}")
 
     def __getitem__(self, item: Any) -> Column:
         if isinstance(item, str):
-            return Column(pl.col(item))
+            return Column(pl.col(item), sql=item, named=True)
         raise TypeError(f"DataFrame[...] expects a column name, got {type(item).__name__}")
 
     def __repr__(self) -> str:

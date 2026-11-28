@@ -26,7 +26,7 @@ from typing import Any
 import polars as pl
 
 from polarspark.errors import unsupported
-from polarspark.sql.column import Column, col_or_lit
+from polarspark.sql.column import Column, col_or_lit, sql_of
 
 __all__ = ["Window", "WindowSpec"]
 
@@ -37,29 +37,39 @@ class WindowSpec:
         # (expr, descending, nulls_last)
         self._order: list[tuple[pl.Expr, bool, bool]] = []
         self._frame: tuple[str, int, int] | None = None  # ("rows"|"range", start, end)
+        # Spark's SQL text for the keys, for the window's generated column name
+        self._partition_sql: list[str] = []
+        self._order_sql: list[str] = []
 
     def _copy(self) -> "WindowSpec":
         s = WindowSpec()
         s._partition = list(self._partition)
         s._order = list(self._order)
         s._frame = self._frame
+        s._partition_sql = list(self._partition_sql)
+        s._order_sql = list(self._order_sql)
         return s
 
     def partitionBy(self, *cols: Any) -> "WindowSpec":
         s = self._copy()
-        s._partition = [col_or_lit(c) for c in _flatten(cols)]
+        cols = _flatten(cols)
+        s._partition = [col_or_lit(c) for c in cols]
+        s._partition_sql = [sql_of(c) for c in cols]
         return s
 
     def orderBy(self, *cols: Any) -> "WindowSpec":
         s = self._copy()
-        order = []
+        order, order_sql = [], []
         for c in _flatten(cols):
             if isinstance(c, Column):
                 desc, nl = c._sort if c._sort is not None else (False, False)
                 order.append((c.expr, desc, nl))
+                order_sql.append(c._sql_text() if c._sort is not None
+                                 else f"{c._sql_text()} ASC NULLS FIRST")
             else:
                 order.append((pl.col(c), False, False))
-        s._order = order
+                order_sql.append(f"{c} ASC NULLS FIRST")
+        s._order, s._order_sql = order, order_sql
         return s
 
     def rowsBetween(self, start: int, end: int) -> "WindowSpec":
@@ -111,7 +121,49 @@ def apply_window(col: Column, spec: WindowSpec) -> Column:
         raise TypeError(f"over() expects a WindowSpec, got {type(spec).__name__}")
     marked = copy.copy(col)
     marked._window = (spec, col)
+    marked._sql = f"{col._sql_text()} OVER ({_spec_sql(spec, col)})"
+    marked._top = None
     return marked
+
+
+_ROWS_TO_CURRENT = {"row_number", "rank", "dense_rank", "percent_rank", "ntile"}
+
+
+def _spec_sql(spec: WindowSpec, inner: Column) -> str:
+    """The OVER (...) text Spark prints for this window and function."""
+    parts = []
+    if spec._partition_sql:
+        parts.append("PARTITION BY " + ", ".join(spec._partition_sql))
+    if spec._order_sql:
+        parts.append("ORDER BY " + ", ".join(spec._order_sql))
+    parts.append(_frame_sql(spec, inner))
+    return " ".join(parts)
+
+
+def _frame_sql(spec: WindowSpec, inner: Column) -> str:
+    kind = getattr(inner, "_wf_kind", None)
+    if kind in _ROWS_TO_CURRENT:
+        return "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+    if kind == "cume_dist":
+        return "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+    if kind in ("lag", "lead"):
+        n = inner._wf_args[1] if kind == "lead" else -inner._wf_args[1]
+        return f"ROWS BETWEEN {n} FOLLOWING AND {n} FOLLOWING"
+    if spec._frame is not None:
+        unit, start, end = spec._frame
+        return f"{unit.upper()} BETWEEN {_bound_sql(start)} AND {_bound_sql(end)}"
+    if spec._order:
+        return "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+    return "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+
+
+def _bound_sql(v: int) -> str:
+    # Spark prints offsets as FOLLOWING, negative ones included (-2 FOLLOWING)
+    if v <= Window.unboundedPreceding:
+        return "UNBOUNDED PRECEDING"
+    if v >= Window.unboundedFollowing:
+        return "UNBOUNDED FOLLOWING"
+    return "CURRENT ROW" if v == 0 else f"{v} FOLLOWING"
 
 
 # --- resolution, called from DataFrame ------------------------------------------
@@ -142,8 +194,8 @@ def window_expr(wcol: Column) -> pl.Expr:
     else:
         e = _agg_window_expr(inner, spec)
     e = e.over(part)
-    name = getattr(wcol, "_alias_name", None)
-    return e.alias(name) if name else e.alias(_default_name(inner))
+    name = wcol._alias_name or wcol._output_name() or _default_name(inner)
+    return e.alias(name)
 
 
 def _default_name(inner: Column) -> str:

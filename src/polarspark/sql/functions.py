@@ -13,6 +13,9 @@ Spark-fidelity shims worth knowing about:
 from __future__ import annotations
 
 import builtins as _b
+import copy as _copy
+import functools as _functools
+import inspect as _inspect
 import re
 import warnings
 from typing import Any, Callable
@@ -20,7 +23,9 @@ from typing import Any, Callable
 import polars as pl
 
 from polarspark.errors import unsupported
-from polarspark.sql.column import Column, check_java_regex, col_or_lit, lit_expr
+from polarspark.sql.column import (
+    Column, case_column, check_java_regex, col_or_lit, lit_expr, lit_sql, sql_of,
+)
 from polarspark.sql import types as T
 
 
@@ -32,7 +37,9 @@ def _c(v: Any) -> pl.Expr:
 # --- core ---------------------------------------------------------------------
 
 def col(name: str) -> Column:
-    return Column(pl.len().alias("*") if name == "*" else pl.col(name))
+    if name == "*":
+        return Column(pl.len().alias("*"))
+    return Column(pl.col(name), sql=name, named=True)
 
 
 column = col
@@ -42,12 +49,13 @@ def lit(v: Any) -> Column:
     if isinstance(v, Column):
         return v
     if isinstance(v, (list, tuple)):
-        return Column(pl.lit(pl.Series([list(v)])).first())
-    return Column(pl.lit(v))
+        return Column(pl.lit(pl.Series([list(v)])).first(), sql=lit_sql(v))
+    return Column(pl.lit(v), sql=lit_sql(v))
 
 
 def when(condition: Column, value: Any) -> Column:
-    return Column(pl.when(condition.expr).then(lit_expr(value)))
+    return case_column(pl.when(condition.expr).then(lit_expr(value)),
+                       [(condition._sql_text(), sql_of(value))])
 
 
 def expr(sql: str) -> Column:
@@ -500,7 +508,7 @@ def format_string(fmt: str, *cols: Any) -> Column:
 def split(c: Any, pattern: str, limit: int = -1) -> Column:
     if limit != -1:
         unsupported("split with limit", "only limit=-1 is supported")
-    if re.escape(pattern) == pattern and not set(pattern) & set(".[](){}*+?^$|\\"):
+    if not set(pattern) & set(".[](){}*+?^$|\\"):
         return Column(_c(c).str.split(pattern))
     check_java_regex(pattern)
     unsupported(f"split by regex {pattern!r}", "polars str.split is literal-only; "
@@ -1018,27 +1026,41 @@ def array_compact(c: Any) -> Column:
 
 
 # --- higher-order functions (lambdas over array elements) ------------------------
+# Spark prints a lambda as lambdafunction(<body>, namedlambdavariable()).
+
+_LAMBDA_VAR = "namedlambdavariable()"
+
+
+def _lambda_body(f: Callable) -> Column:
+    return f(Column(pl.element(), sql=_LAMBDA_VAR))
+
+
+def _hof(name: str, c: Any, body: Column, raw: pl.Expr) -> Column:
+    return Column(raw, sql=f"{name}({sql_of(c)}, lambdafunction({body._sql_text()}, {_LAMBDA_VAR}))")
+
 
 def transform(c: Any, f: Callable) -> Column:
     """F.transform(col, lambda x: ...) -> polars list.eval."""
-    body = f(Column(pl.element()))
-    return Column(_c(c).list.eval(body.expr))
+    body = _lambda_body(f)
+    return _hof("transform", c, body, _c(c).list.eval(body.expr))
 
 
 def filter(c: Any, f: Callable) -> Column:  # noqa: A001
-    body = f(Column(pl.element()))
-    return Column(_c(c).list.eval(pl.element().filter(body.expr)))
+    body = _lambda_body(f)
+    return _hof("filter", c, body, _c(c).list.eval(pl.element().filter(body.expr)))
 
 
 def exists(c: Any, f: Callable) -> Column:
-    body = f(Column(pl.element()))
+    body = _lambda_body(f)
     # ignore_nulls=False = Kleene logic, matching Spark's three-valued EXISTS
-    return Column(_c(c).list.eval(body.expr.any(ignore_nulls=False)).list.first())
+    return _hof("exists", c, body,
+                _c(c).list.eval(body.expr.any(ignore_nulls=False)).list.first())
 
 
 def forall(c: Any, f: Callable) -> Column:
-    body = f(Column(pl.element()))
-    return Column(_c(c).list.eval(body.expr.all(ignore_nulls=False)).list.first())
+    body = _lambda_body(f)
+    return _hof("forall", c, body,
+                _c(c).list.eval(body.expr.all(ignore_nulls=False)).list.first())
 
 
 # --- structs ----------------------------------------------------------------------
@@ -1124,12 +1146,14 @@ def udf(f: Callable | None = None, returnType: Any = None):
                 stacklevel=2,
             )
             exprs = [_c(c) for c in cols]
+            sql = _udf_sql(fn, cols)
             if _b.len(exprs) == 1:
-                return Column(exprs[0].map_elements(fn, return_dtype=rt.to_polars()))
+                return Column(exprs[0].map_elements(fn, return_dtype=rt.to_polars()), sql=sql)
             return Column(
                 pl.struct(exprs).map_elements(
                     lambda row: fn(*row.values()), return_dtype=rt.to_polars()
-                )
+                ),
+                sql=sql,
             )
 
         return call
@@ -1157,8 +1181,125 @@ def pandas_udf(f: Callable | None = None, returnType: Any = None, functionType: 
                 return pl.from_pandas(out)
 
             src = exprs[0] if _b.len(exprs) == 1 else pl.struct(exprs)
-            return Column(src.map_batches(run, return_dtype=rt.to_polars()))
+            return Column(src.map_batches(run, return_dtype=rt.to_polars()),
+                          sql=_udf_sql(fn, cols))
 
         return call
 
     return wrap(f) if callable(f) else wrap
+
+
+def _udf_sql(fn: Callable, cols: tuple) -> str:
+    return f"{fn.__name__}({', '.join(sql_of(c) for c in cols)})"
+
+
+# --- Spark's generated names ------------------------------------------------------
+# Spark names an unaliased expression after its SQL text, so every public
+# function names its result: by default `<name>(<arguments>)`, with defaults
+# included and None arguments left out. The tables hold Spark's exceptions;
+# tests/test_default_names.py checks them against Spark.
+
+_UPPERCASE = {
+    "sqrt", "cbrt", "exp", "log10", "log2", "log1p", "ceil", "floor", "signum",
+    "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "atan2",
+    "degrees", "radians", "hypot", "spark_partition_id", "rank", "dense_rank",
+    "percent_rank",
+}
+_RENAMED = {
+    "mean": "avg", "array_agg": "collect_list", "approxCountDistinct": "approx_count_distinct",
+    "variance": "var_samp", "dateadd": "date_add", "now": "current_timestamp",
+    "pow": "POWER", "power": "POWER",
+}
+_HIDDEN = {"first": {"ignorenulls"}, "last": {"ignorenulls"}, "any_value": {"ignoreNulls"}}
+_TOP = {"explode": "col", "explode_outer": "col"}  # Spark's generator output name
+
+_ARRAY_SORT_LAMBDA = (
+    "lambdafunction((IF(((namedlambdavariable() IS NULL) AND (namedlambdavariable() IS NULL)), 0, "
+    "(IF((namedlambdavariable() IS NULL), 1, (IF((namedlambdavariable() IS NULL), -1, "
+    "(IF((namedlambdavariable() < namedlambdavariable()), -1, "
+    "(IF((namedlambdavariable() > namedlambdavariable()), 1, 0)))))))))), "
+    "namedlambdavariable(), namedlambdavariable())"
+)
+
+
+def _args(*values: Any) -> str:
+    return ", ".join(sql_of(v) for v in values)
+
+
+def _distinct(fn: str) -> Callable[[dict], str]:
+    return lambda a: f"{fn}(DISTINCT {_args(*a.values())})"
+
+
+def _offset_fn(fn: str) -> Callable[[dict], str]:
+    return lambda a: f"{fn}({_args(a['c'], a['offset'], a['default'])})"
+
+
+_CUSTOM: dict[str, Callable[[dict], str]] = {
+    "count": lambda a: "count(1)" if a["c"] == "*" else f"count({_args(a['c'])})",
+    "count_distinct": lambda a: f"count(DISTINCT {_args(a['c'], *a['cols'])})",
+    "countDistinct": lambda a: f"count(DISTINCT {_args(a['c'], *a['cols'])})",
+    "sum_distinct": _distinct("sum"),
+    "sumDistinct": _distinct("sum"),
+    "isnull": lambda a: f"({_args(a['c'])} IS NULL)",
+    "log": lambda a: (f"ln({_args(a['arg1'])})" if a["arg2"] is None
+                      else f"LOG({_args(a['arg1'], a['arg2'])})"),
+    "regexp_replace": lambda a: f"regexp_replace({_args(*a.values())}, 1)",
+    "position": lambda a: f"position({_args(*a.values())}, 1)",
+    "array_sort": lambda a: f"array_sort({_args(a['c'])}, {_ARRAY_SORT_LAMBDA})",
+    "unix_timestamp": lambda a: (
+        f"unix_timestamp({_args(a['c'] if a['c'] is not None else current_timestamp(), a['format'])})"
+    ),
+    "lag": _offset_fn("lag"),
+    "lead": _offset_fn("lead"),
+}
+
+# Named where they are built (or not Column-valued at all)
+_NOT_NAMED = {
+    "col", "column", "lit", "when", "expr", "broadcast", "udf", "pandas_udf",
+    "transform", "filter", "exists", "forall", "java_datetime_format_to_chrono",
+}
+
+
+def _spark_named(fn: Callable, exported: str) -> Callable:
+    sig = _inspect.signature(fn)
+    custom = _CUSTOM.get(exported)
+    hidden = _HIDDEN.get(exported, set())
+    sql_name = _RENAMED.get(exported, exported.upper() if exported in _UPPERCASE else exported)
+
+    @_functools.wraps(fn)
+    def named(*args: Any, **kwargs: Any) -> Any:
+        out = fn(*args, **kwargs)
+        if not isinstance(out, Column):
+            return out
+        bound = sig.bind(*args, **kwargs)
+        bound.apply_defaults()
+        if custom is not None:
+            sql = custom(bound.arguments)
+        else:
+            shown: list[Any] = []
+            for pname, value in bound.arguments.items():
+                if pname in hidden:
+                    continue
+                kind = sig.parameters[pname].kind
+                if kind is _inspect.Parameter.VAR_KEYWORD:
+                    continue
+                values = value if kind is _inspect.Parameter.VAR_POSITIONAL else (value,)
+                shown.extend(v for v in values if v is not None)
+            sql = f"{sql_name}({_args(*shown)})"
+        out = _copy.copy(out)
+        out._sql, out._top, out._named = sql, _TOP.get(exported), False
+        return out
+
+    return named
+
+
+def _name_public_functions() -> None:
+    namespace = globals()
+    for exported, fn in list(namespace.items()):
+        if (exported.startswith("_") or exported in _NOT_NAMED
+                or not _inspect.isfunction(fn) or fn.__module__ != __name__):
+            continue
+        namespace[exported] = _spark_named(fn, exported)
+
+
+_name_public_functions()

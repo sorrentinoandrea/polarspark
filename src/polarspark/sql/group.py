@@ -52,7 +52,7 @@ class GroupedData:
                 raise TypeError(f"agg() expects Columns, got {type(c).__name__}")
             if c._window is not None:
                 raise TypeError("window expressions are not allowed in agg()")
-            aggs.append(c.expr)
+            aggs.append(c._named_expr())
         return self._result(aggs)
 
     def count(self):
