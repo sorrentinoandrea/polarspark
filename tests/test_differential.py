@@ -542,6 +542,25 @@ def test_window_whole_partition(check):
     check(build)
 
 
+def test_window_running_first_and_last(check):
+    # first is the partition's first value in window order, NULL included
+    # (carol's qty); last is the value at the row's last peer (price ties)
+    def build(s, F, W):
+        by_price = W.orderBy("price", "order_id")
+        ties = W.partitionBy("product").orderBy("price")
+        return _orders(s).select(
+            "order_id",
+            F.first("qty").over(W.partitionBy("customer").orderBy("order_id")).alias("f"),
+            F.first(F.col("qty") * 2).over(by_price).alias("f2"),
+            F.first("customer").over(W.partitionBy("product").orderBy("price", "order_id")
+                                     .rangeBetween(W.unboundedPreceding, W.currentRow)).alias("fr"),
+            F.first(F.lit(7)).over(ties).alias("f7"),
+            F.first("qty").over(W.orderBy(F.col("order_id").desc())).alias("fd"),
+            F.last("price").over(ties).alias("l"),
+        )
+    check(build)
+
+
 def test_window_rows_frame(check):
     def build(s, F, W):
         w = (W.partitionBy("customer").orderBy("order_id")

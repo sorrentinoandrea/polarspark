@@ -328,6 +328,10 @@ def _agg_window_expr(inner: Column, w: _Window, df: Any) -> pl.Expr:
 
     if frame is None or frame == ("range", Window.unboundedPreceding, Window.currentRow):
         running = _running(op, src)
+        if op == "first":
+            # one value per partition (each frame starts at its first row), so
+            # peers change nothing, and a single value cannot be gathered from
+            return running
         # RANGE frame includes peers (order-key ties): every row takes the running
         # value at the LAST row of its tie group. Broadcast via row indices, not
         # value fills — the running value itself may legitimately be null.
