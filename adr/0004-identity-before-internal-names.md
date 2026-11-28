@@ -1,6 +1,6 @@
 # 0004 — Column identity before internal names: the plan keeps display names until stage 6
 
-- **Status:** Proposed (accepted when the stage 4 branch, `column-ids`, merges)
+- **Status:** Accepted
 - **Date:** 2026-11-28
 - **Related:** [0001](0001-column-identity-and-hardening-plan.md) (refines its storage of internal names), [0003](0003-column-identity-delivery-plan.md) (PR 3)
 
