@@ -147,6 +147,8 @@ AGGREGATES = [
     "F.median('d')", "F.percentile_approx('d', 0.5)", "F.product('i')", "F.mode('i')",
     "F.any_value('i')", "F.bool_and('b')", "F.every('b')", "F.bool_or('b')", "F.some('b')",
     "F.count_if('b')", "F.max(F.col('i') + 1)", "F.sum(F.col('i') * F.col('n'))",
+    "F.count(F.col('i'))", "F.count(df.i + 1)", "F.count(F.lit(1))", "F.count(F.lit(None))",
+    "F.sum(F.lit(1))",
 ]
 
 

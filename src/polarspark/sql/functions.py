@@ -48,8 +48,17 @@ def _aggregate(op: str, build: Callable[[pl.Expr], pl.Expr], c: Any) -> Column:
     """The aggregate build(c), marked `agg=(op, source)` so that window.py
     can run it over an ordered window and group.py can pivot it. The source
     is the same input the aggregate resolves."""
-    source = column_arg(c)
+    source = computed_column(_per_row, column_arg(c))
     return computed_column(build, source, agg=(op, source))
+
+
+def _per_row(e: pl.Expr) -> pl.Expr:
+    """`e` with a value for every row. polars evaluates an expression on no
+    column, such as a literal, once, so count(1) would count one row and
+    sum(1) add 1 once; Spark evaluates it per row (count(1) counts rows)."""
+    if e.meta.root_names():
+        return e
+    return pl.when(pl.repeat(True, pl.len())).then(e)
 
 
 # --- core ---------------------------------------------------------------------
@@ -311,9 +320,14 @@ def max(c: Any) -> Column:  # noqa: A001
     return _aggregate("max", lambda e: e.max(), c)
 
 
+def _is_star(c: Any) -> bool:
+    # not `c == "*"` alone: on a Column, == builds a Column, which is no bool
+    return isinstance(c, str) and c == "*"
+
+
 def count(c: Any) -> Column:
-    if isinstance(c, str) and c == "*":
-        return Column(pl.len().cast(pl.Int64), agg=("count", pl.lit(1)))
+    if _is_star(c):
+        return Column(pl.len().cast(pl.Int64), agg=("count", _per_row(pl.lit(1))))
     return _aggregate("count", lambda e: e.count().cast(pl.Int64), c)
 
 
@@ -1265,7 +1279,7 @@ def _offset_fn(fn: str) -> Callable[[dict], str]:
 
 
 _CUSTOM: dict[str, Callable[[dict], str]] = {
-    "count": lambda a: "count(1)" if a["c"] == "*" else f"count({_args(a['c'])})",
+    "count": lambda a: "count(1)" if _is_star(a["c"]) else f"count({_args(a['c'])})",
     "count_distinct": lambda a: f"count(DISTINCT {_args(a['c'], *a['cols'])})",
     "countDistinct": lambda a: f"count(DISTINCT {_args(a['c'], *a['cols'])})",
     "sum_distinct": _distinct("sum"),

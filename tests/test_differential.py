@@ -171,6 +171,25 @@ def test_global_agg(check):
         F.sum("qty").alias("s"), F.max("price").alias("m")))
 
 
+def _literal_and_expression_aggregates(F):
+    # count(1) counts rows and sum(1) adds 1 per row, as in Spark (polars
+    # evaluates a literal once); count takes any column expression
+    return [
+        F.count(F.lit(1)), F.count(F.lit(None)), F.sum(F.lit(1)), F.avg(F.lit(2.0)),
+        F.max(F.lit(3) + 1), F.count(F.col("qty")), F.count(F.col("qty") + F.col("price")),
+        F.count(F.when(F.col("price") > 2, 1)),
+    ]
+
+
+def test_aggregates_of_literals_and_expressions(check):
+    check(lambda s, F, W: _orders(s).agg(*_literal_and_expression_aggregates(F)))
+
+
+def test_grouped_aggregates_of_literals_and_expressions(check):
+    check(lambda s, F, W: _orders(s).groupBy("product").agg(
+        *_literal_and_expression_aggregates(F)))
+
+
 def test_stddev_variance(check):
     check(lambda s, F, W: _orders(s).agg(
         F.stddev("price").alias("sd"),
@@ -544,6 +563,23 @@ def test_window_ntile(check):
     def build(s, F, W):
         w = W.orderBy("order_id")
         return _orders(s).select("order_id", F.ntile(4).over(w).alias("nt"))
+    check(build)
+
+
+def test_window_aggregates_of_literals(check):
+    # count(*) and literal sources over ordered windows: running, with peers
+    # (product ties), sliding, and over a whole partition
+    def build(s, F, W):
+        running = W.partitionBy("customer").orderBy("price")
+        return _orders(s).select(
+            "order_id",
+            F.count("*").over(running).alias("c_star"),
+            F.count(F.lit(1)).over(running).alias("c1"),
+            F.count(F.col("qty") + 1).over(running).alias("cq"),
+            F.sum(F.lit(1)).over(W.orderBy("product")).alias("s1"),
+            F.sum(F.lit(2)).over(W.orderBy("order_id").rowsBetween(-1, 0)).alias("slide"),
+            F.count(F.lit(1)).over(W.partitionBy("product")).alias("part"),
+        )
     check(build)
 
 
