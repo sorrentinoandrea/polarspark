@@ -228,10 +228,14 @@ class DataFrame:
                 "polarspark joins need column names: on='key' or on=['k1', 'k2']",
             )
         keys = [on] if isinstance(on, str) else list(on)
+        # Spark's output order: keys as listed in `on`, then the left side's
+        # other columns, then the right side's (semi/anti: no right side).
+        out = keys + [c for c in self.columns if c not in keys]
         if how not in ("semi", "anti"):
             self._check_join_overlap(other, keys, "join")
+            out += [c for c in other.columns if c not in keys]
         return DataFrame(
-            self._lf.join(other._lf, on=keys, how=how, coalesce=True),
+            self._lf.join(other._lf, on=keys, how=how, coalesce=True).select(out),
             self._session,
         )
 

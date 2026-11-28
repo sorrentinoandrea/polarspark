@@ -232,6 +232,33 @@ def test_join_semi_anti(check):
           .select("order_id"))
 
 
+@pytest.mark.parametrize(
+    "how", ["inner", "left", "right", "outer", "left_semi", "left_anti"]
+)
+@pytest.mark.parametrize("on", [["product", "customer"], ["customer", "product"]])
+def test_join_output_column_order(check, how, on):
+    # No select(): the output column order itself is under test. In ORDERS,
+    # customer comes before product, so one `on` order differs from it.
+    def build(s, F, W):
+        prefs = s.createDataFrame(
+            [("widget", "alice", "gift"), ("gizmo", "bob", "rush"), ("gadget", "erin", "none")],
+            "product STRING, customer STRING, note STRING",
+        )
+        return _orders(s).join(prefs, on=on, how=how)
+    check(build)
+
+
+def test_union_after_join_lines_up_by_position(check):
+    # union() matches columns by position, so it depends on the join's order.
+    def build(s, F, W):
+        joined = _orders(s).join(_cats(s), on="product")
+        spelled_out = joined.select(
+            "product", "order_id", "customer", "qty", "price", "category"
+        )
+        return joined.union(spelled_out)
+    check(build)
+
+
 def test_cross_join(check):
     check(lambda s, F, W: _orders(s).select("order_id").crossJoin(
         _cats(s).select("category")))
