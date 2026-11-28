@@ -29,4 +29,6 @@ jobs:
         run: uv sync --dev
 
       - name: Run differential test suite
+        env:
+          POLARSPARK_REQUIRE_SPARK: "1"
         run: uv run pytest tests/ -q --tb=short

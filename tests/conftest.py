@@ -1,12 +1,23 @@
+import os
 import shutil
 
 import pytest
 
 from polarspark.sql import SparkSession as PolarsSession
 
+# Set in CI, where a missing Spark must fail the run instead of skipping every
+# differential test.
+REQUIRE_SPARK_ENV = "POLARSPARK_REQUIRE_SPARK"
+
 
 def _java_available() -> bool:
     return shutil.which("java") is not None
+
+
+def _no_spark(reason: str) -> None:
+    if os.environ.get(REQUIRE_SPARK_ENV) == "1":
+        pytest.fail(f"{REQUIRE_SPARK_ENV}=1 but {reason}", pytrace=False)
+    return None
 
 
 @pytest.fixture(scope="session")
@@ -17,13 +28,13 @@ def ps():
 
 @pytest.fixture(scope="session")
 def real_spark():
-    """Real PySpark session, or None when no JVM is available (polars-only run)."""
+    """Real PySpark session, or None when no JVM is available (tests skip)."""
     if not _java_available():
-        return None
+        return _no_spark("no java on PATH")
     try:
         from pyspark.sql import SparkSession
     except ImportError:
-        return None
+        return _no_spark("pyspark is not installed")
     return (
         SparkSession.builder.master("local[2]")
         .appName("polarspark-differential")

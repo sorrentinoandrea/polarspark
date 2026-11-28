@@ -1,6 +1,8 @@
 """Differential tests for the second coverage tranche: higher-order functions,
 pandas_udf, unpivot, toDF, stat, boolean aggregates."""
 
+import pytest
+
 DATA = [
     (1, "a", [1, 2, 3], 1.5),
     (2, "b", [4, None, 6], 2.5),
@@ -90,7 +92,7 @@ def test_stat_corr_cov(ps, real_spark):
     got_cov = p.stat.cov("x", "y")
     if real_spark is None:
         assert 0.99 < got_corr <= 1.0
-        return
+        pytest.skip("no Spark session: polars side ran, result not compared")
     sdf = real_spark.createDataFrame(data, schema)
     assert math.isclose(got_corr, sdf.stat.corr("x", "y"), rel_tol=1e-9)
     assert math.isclose(got_cov, sdf.stat.cov("x", "y"), rel_tol=1e-9)

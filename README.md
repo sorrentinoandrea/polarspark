@@ -65,8 +65,11 @@ result.show()
 
 ```sh
 uv sync --dev          # includes real pyspark for differential tests
-uv run pytest          # needs Java 17 for the Spark side; polars-only otherwise
+uv run pytest          # needs Java 17; without it, differential tests skip
 ```
+
+The dev container ships Java 17, so a local run compares against real Spark. CI sets
+`POLARSPARK_REQUIRE_SPARK=1`, which turns a missing Spark into a failure instead of skips.
 
 Status: pre-release. See [DESIGN.md](DESIGN.md) for architecture and
 [UNSUPPORTED.md](UNSUPPORTED.md) for the compatibility contract.

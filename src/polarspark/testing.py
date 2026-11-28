@@ -75,8 +75,9 @@ def run_differential(
 ) -> None:
     """build(spark, F, Window) -> DataFrame, executed on both engines.
 
-    With no spark_session (no JVM), the polars side still runs — it validates
-    that the pipeline executes; result fidelity is CI's job.
+    With no spark_session (no JVM), the polars side still runs, so a crash
+    there fails the test, but the test is then skipped rather than passed:
+    nothing was compared, so a green run must never come from this path.
     """
     from polarspark.sql import Window as PWindow
     from polarspark.sql import functions as PF
@@ -84,7 +85,9 @@ def run_differential(
     got = build(polars_session, PF, PWindow)
     if spark_session is None:
         got.collect()
-        return
+        import pytest
+
+        pytest.skip("no Spark session: polars side ran, result not compared")
     from pyspark.sql import Window as SWindow  # type: ignore[import-not-found]
     from pyspark.sql import functions as SF
 
