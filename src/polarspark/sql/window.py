@@ -15,27 +15,33 @@ Frames supported:
 - rowsBetween(unboundedPreceding, unboundedFollowing) / no orderBy
 - rowsBetween(-n, 0) for sum/min/max/avg (rolling)
 Anything else raises (see UNSUPPORTED.md).
+
+A WindowSpec's keys, a window function's column argument and an aggregate's
+`_agg` source are inputs (column.py): Columns, or literals. They resolve
+against the DataFrame the window runs on, when select/withColumn applies the
+window (`window_column`). Here `df` is that DataFrame; `frame` is the window
+frame (rows/range bounds).
 """
 
 from __future__ import annotations
 
 import copy
 import sys
-from typing import Any
+from typing import Any, NamedTuple
 
 import polars as pl
 
 from polarspark.errors import unsupported
-from polarspark.sql.column import Column, col_or_lit, sql_of
+from polarspark.sql.column import Column, column_arg, resolve_input, sql_of
 
 __all__ = ["Window", "WindowSpec"]
 
 
 class WindowSpec:
     def __init__(self):
-        self._partition: list[pl.Expr] = []
-        # (expr, descending, nulls_last)
-        self._order: list[tuple[pl.Expr, bool, bool]] = []
+        self._partition: list[Any] = []  # inputs
+        # (input, descending, nulls_last)
+        self._order: list[tuple[Any, bool, bool]] = []
         self._frame: tuple[str, int, int] | None = None  # ("rows"|"range", start, end)
         # Spark's SQL text for the keys, for the window's generated column name
         self._partition_sql: list[str] = []
@@ -53,7 +59,7 @@ class WindowSpec:
     def partitionBy(self, *cols: Any) -> "WindowSpec":
         s = self._copy()
         cols = _flatten(cols)
-        s._partition = [col_or_lit(c) for c in cols]
+        s._partition = [column_arg(c) for c in cols]
         s._partition_sql = [sql_of(c) for c in cols]
         return s
 
@@ -61,14 +67,12 @@ class WindowSpec:
         s = self._copy()
         order, order_sql = [], []
         for c in _flatten(cols):
-            if isinstance(c, Column):
-                desc, nl = c._sort if c._sort is not None else (False, False)
-                order.append((c.expr, desc, nl))
-                order_sql.append(c._sql_text() if c._sort is not None
-                                 else f"{c._sql_text()} ASC NULLS FIRST")
-            else:
-                order.append((pl.col(c), False, False))
-                order_sql.append(f"{c} ASC NULLS FIRST")
+            if not isinstance(c, (Column, str)):
+                raise TypeError(f"orderBy expects Columns or column names, got {type(c).__name__}")
+            sort = c._sort if isinstance(c, Column) else None
+            desc, nl = sort if sort is not None else (False, False)
+            order.append((column_arg(c), desc, nl))
+            order_sql.append(sql_of(c) if sort is not None else f"{sql_of(c)} ASC NULLS FIRST")
         s._order, s._order_sql = order, order_sql
         return s
 
@@ -81,6 +85,21 @@ class WindowSpec:
         s = self._copy()
         s._frame = ("range", start, end)
         return s
+
+    def _resolve(self, df: Any) -> "_Window":
+        return _Window(
+            [resolve_input(p, df) for p in self._partition],
+            [(resolve_input(o, df), desc, nl) for o, desc, nl in self._order],
+            self._frame,
+        )
+
+
+class _Window(NamedTuple):
+    """A WindowSpec with its keys resolved against the DataFrame it runs on."""
+
+    partition: list[pl.Expr]
+    order: list[tuple[pl.Expr, bool, bool]]  # (expr, descending, nulls_last)
+    frame: tuple[str, int, int] | None
 
 
 class Window:
@@ -169,51 +188,48 @@ def _bound_sql(v: int) -> str:
 # --- resolution, called from DataFrame ------------------------------------------
 
 
-def sort_for_window(lf: pl.LazyFrame, spec: WindowSpec) -> pl.LazyFrame:
+def window_column(lf: pl.LazyFrame, wcol: Column, df: Any) -> tuple[pl.LazyFrame, pl.Expr]:
+    """A window-marked Column on `lf`, which extends `df`'s plan: `lf` sorted
+    into window order, and the column's expression on it. The column's
+    inputs resolve against `df`."""
+    spec, inner = wcol._window
+    w = spec._resolve(df)
+    return _sort_for_window(lf, w), _window_expr(wcol, inner, w, df)
+
+
+def _sort_for_window(lf: pl.LazyFrame, w: _Window) -> pl.LazyFrame:
     """Sort the frame so window order == row order within each partition."""
-    if not spec._order:
+    if not w.order:
         return lf
-    by = [e for e, _, _ in spec._order]
-    desc = [d for _, d, _ in spec._order]
-    nl = [n for _, _, n in spec._order]
-    if spec._partition:
-        by = spec._partition + by
-        desc = [False] * len(spec._partition) + desc
-        nl = [False] * len(spec._partition) + nl
+    by = [e for e, _, _ in w.order]
+    desc = [d for _, d, _ in w.order]
+    nl = [n for _, _, n in w.order]
+    if w.partition:
+        by = w.partition + by
+        desc = [False] * len(w.partition) + desc
+        nl = [False] * len(w.partition) + nl
     return lf.sort(by=by, descending=desc, nulls_last=nl, maintain_order=True)
 
 
-def window_expr(wcol: Column) -> pl.Expr:
-    """Build the polars expression for a window-marked Column (frame pre-sorted)."""
-    spec, inner = wcol._window
-    part = spec._partition if spec._partition else [pl.lit(1)]
+def _window_expr(wcol: Column, inner: Column, w: _Window, df: Any) -> pl.Expr:
+    """The polars expression for a window-marked Column (frame pre-sorted)."""
+    part = w.partition if w.partition else [pl.lit(1)]
 
     kind = getattr(inner, "_wf_kind", None)
     if kind is not None:
-        e = _ranking_expr(kind, inner._wf_args, spec)
+        e = _ranking_expr(kind, inner._wf_args, w, df)
     else:
-        e = _agg_window_expr(inner, spec)
-    e = e.over(part)
-    name = wcol._alias_name or wcol._output_name() or _default_name(inner)
-    return e.alias(name)
+        e = _agg_window_expr(inner, w, df)
+    # apply_window always sets _sql, so a windowed column always has a name
+    return e.over(part).alias(wcol._alias_name or wcol._output_name())
 
 
-def _default_name(inner: Column) -> str:
-    kind = getattr(inner, "_wf_kind", None)
-    if kind:
-        return kind
-    try:
-        return inner.expr.meta.output_name()
-    except Exception:  # noqa: BLE001
-        return "window"
+def _order_struct(w: _Window) -> pl.Expr:
+    return pl.struct([e.alias(f"_o{i}") for i, (e, _, _) in enumerate(w.order)])
 
 
-def _order_struct(spec: WindowSpec) -> pl.Expr:
-    return pl.struct([e.alias(f"_o{i}") for i, (e, _, _) in enumerate(spec._order)])
-
-
-def _require_order(spec: WindowSpec, what: str) -> None:
-    if not spec._order:
+def _require_order(w: _Window, what: str) -> None:
+    if not w.order:
         raise ValueError(f"{what} requires an ordered window (Window.orderBy), same as Spark")
 
 
@@ -221,9 +237,9 @@ def _rn() -> pl.Expr:
     return pl.int_range(pl.len(), dtype=pl.Int64) + 1
 
 
-def _ranking_expr(kind: str, args: tuple, spec: WindowSpec) -> pl.Expr:
-    _require_order(spec, kind)
-    ok = _order_struct(spec)
+def _ranking_expr(kind: str, args: tuple, w: _Window, df: Any) -> pl.Expr:
+    _require_order(w, kind)
+    ok = _order_struct(w)
     rn = _rn()
     n = pl.len()
 
@@ -260,21 +276,23 @@ def _ranking_expr(kind: str, args: tuple, spec: WindowSpec) -> pl.Expr:
             .cast(pl.Int32)
         )
     if kind in ("lag", "lead"):
-        e, offset, default = args
+        source, offset, default = args
+        e = resolve_input(source, df)
         shift = offset if kind == "lag" else -offset
         if default is None:
             return e.shift(shift)
         return e.shift(shift, fill_value=default)
     if kind == "nth_value":
-        e, k = args
+        source, k = args
+        e = resolve_input(source, df)
         return pl.when(_rn() >= k).then(e.get(k - 1)).otherwise(None)
     unsupported(f"window function {kind}")
     raise AssertionError("unreachable")
 
 
-def _agg_window_expr(inner: Column, spec: WindowSpec) -> pl.Expr:
-    frame = spec._frame
-    ordered = bool(spec._order)
+def _agg_window_expr(inner: Column, w: _Window, df: Any) -> pl.Expr:
+    frame = w.frame
+    ordered = bool(w.order)
 
     whole_partition = (
         not ordered
@@ -282,7 +300,7 @@ def _agg_window_expr(inner: Column, spec: WindowSpec) -> pl.Expr:
         or frame == ("range", Window.unboundedPreceding, Window.unboundedFollowing)
     )
     if whole_partition:
-        return inner.expr  # .over(part) appended by caller broadcasts the scalar
+        return inner._resolve(df)  # .over(part) appended by caller broadcasts the scalar
 
     agg = getattr(inner, "_agg", None)
     if agg is None:
@@ -290,14 +308,15 @@ def _agg_window_expr(inner: Column, spec: WindowSpec) -> pl.Expr:
             "this expression over an ordered window",
             "only sum/avg/min/max/count/first/last support running windows",
         )
-    op, src = agg
+    op, source = agg
+    src = resolve_input(source, df)
 
     if frame is None or frame == ("range", Window.unboundedPreceding, Window.currentRow):
         running = _running(op, src)
         # RANGE frame includes peers (order-key ties): every row takes the running
         # value at the LAST row of its tie group. Broadcast via row indices, not
         # value fills — the running value itself may legitimately be null.
-        ok = _order_struct(spec)
+        ok = _order_struct(w)
         idx = pl.int_range(pl.len())
         last_peer_idx = (
             pl.when(ok.is_last_distinct()).then(idx).otherwise(None).backward_fill()

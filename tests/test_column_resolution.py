@@ -56,6 +56,46 @@ def test_bound_references_after_a_join(check):
     check(build)
 
 
+def test_bound_references_in_windows_after_a_join(check):
+    def build(s, F, W):
+        a = s.createDataFrame(
+            [(1, "a", 2.0), (2, "a", None), (3, "b", 4.0), (4, "a", 1.0), (5, "b", 3.0)],
+            "id INT, k STRING, v DOUBLE")
+        b = s.createDataFrame([(1, 10), (2, 30), (3, 20), (4, 20), (5, 10)], "id INT, w INT")
+        j = a.join(b, "id")
+        w = W.partitionBy(a.k).orderBy(b.w.desc())
+        return j.select(
+            a.id,
+            F.row_number().over(w).alias("r"),
+            F.lag(b["w"], 1, 0).over(w).alias("l"),
+            F.nth_value(a.v, 2).over(w).alias("n"),
+            F.sum(a.v + b.w).over(W.orderBy(b.w)).alias("s"),
+            F.max(b.w).over(W.partitionBy(a["k"])).alias("m"),
+        )
+    check(build)
+
+
+def test_window_inputs_resolve_against_the_frame(ps):
+    # Keys, window-function arguments and aggregate sources bound by id only:
+    # resolving by plain name would look for a column "taken_as" and fail.
+    from polarspark.sql import Window as W
+    from polarspark.sql import functions as F
+
+    df = _df(ps)
+    i, k, v = (ref_column("taken_as", c.id) for c in df._cols)
+
+    def windows(i, k, v):
+        w = W.partitionBy(k).orderBy(i.desc())
+        return df.select(F.lag(v).over(w), F.nth_value(v, 1).over(w), F.sum(v).over(w),
+                         F.max(v).over(W.partitionBy(k)))
+
+    assert windows(i, k, v).collect() == windows(F.col("id"), "k", "v").collect()
+    def pivot(v):  # groupBy row order is not fixed
+        return sorted(df.groupBy("k").pivot("id", [1, 2]).agg(F.sum(v)).collect(), key=str)
+
+    assert pivot(v) == pivot("v")
+
+
 # --- trees ------------------------------------------------------------------------------------
 
 def test_function_arguments_resolve_against_the_frame(ps):
@@ -118,3 +158,12 @@ def test_columns_without_an_expression_raise_when_used(ps):
         F.sum("v").over(Window.orderBy("id")) * 2
     with pytest.raises(TypeError, match="can only follow F.when"):
         F.col("v").otherwise(0)
+    # window keys and window-function arguments
+    with pytest.raises(TypeError, match=r"must be used with \.over"):
+        Window.orderBy(F.rank())
+    with pytest.raises(TypeError, match="windowed column"):
+        Window.partitionBy(F.sum("v").over(Window.orderBy("id")))
+    with pytest.raises(TypeError, match=r"must be used with \.over"):
+        F.lag(F.row_number())
+    with pytest.raises(TypeError, match="Columns or column names"):
+        Window.orderBy(1)

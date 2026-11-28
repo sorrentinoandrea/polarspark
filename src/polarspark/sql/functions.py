@@ -32,8 +32,8 @@ import polars as pl
 
 from polarspark.errors import unsupported
 from polarspark.sql.column import (
-    Column, case_column, check_java_regex, col_or_lit, column_arg, computed_column, lit_sql,
-    operand, ref_column, sql_of,
+    Column, case_column, check_java_regex, column_arg, computed_column, lit_sql, operand,
+    ref_column, sql_of,
 )
 from polarspark.sql import types as T
 
@@ -44,11 +44,12 @@ def _fn(build: Callable[..., pl.Expr], *args: Any, **fields: Any) -> Column:
     return computed_column(build, *(column_arg(a) for a in args), **fields)
 
 
-def _c(v: Any) -> pl.Expr:
-    """An argument as a finished polars expression (strings are column names).
-    Only for the markers window.py and group.py still read as polars
-    expressions: `_agg` sources and window-function arguments."""
-    return col_or_lit(v)
+def _aggregate(op: str, build: Callable[[pl.Expr], pl.Expr], c: Any) -> Column:
+    """The aggregate build(c), marked `agg=(op, source)` so that window.py
+    can run it over an ordered window and group.py can pivot it. The source
+    is the same input the aggregate resolves."""
+    source = column_arg(c)
+    return computed_column(build, source, agg=(op, source))
 
 
 # --- core ---------------------------------------------------------------------
@@ -281,11 +282,8 @@ def _null_if_empty(agg: pl.Expr, source: pl.Expr) -> pl.Expr:
     return pl.when(source.count() > 0).then(agg).otherwise(pl.lit(None))
 
 
-# `agg=(op, source)` lets window.py rewrite a running aggregate and group.py
-# pivot one; both still read the source as a finished polars expression.
-
 def sum(c: Any) -> Column:  # noqa: A001
-    return _fn(lambda e: _null_if_empty(e.sum(), e), c, agg=("sum", _c(c)))
+    return _aggregate("sum", lambda e: _null_if_empty(e.sum(), e), c)
 
 
 def sum_distinct(c: Any) -> Column:
@@ -299,24 +297,24 @@ sumDistinct = sum_distinct
 
 
 def avg(c: Any) -> Column:
-    return _fn(lambda e: e.mean(), c, agg=("avg", _c(c)))
+    return _aggregate("avg", lambda e: e.mean(), c)
 
 
 mean = avg
 
 
 def min(c: Any) -> Column:  # noqa: A001
-    return _fn(lambda e: e.min(), c, agg=("min", _c(c)))
+    return _aggregate("min", lambda e: e.min(), c)
 
 
 def max(c: Any) -> Column:  # noqa: A001
-    return _fn(lambda e: e.max(), c, agg=("max", _c(c)))
+    return _aggregate("max", lambda e: e.max(), c)
 
 
 def count(c: Any) -> Column:
     if isinstance(c, str) and c == "*":
         return Column(pl.len().cast(pl.Int64), agg=("count", pl.lit(1)))
-    return _fn(lambda e: e.count().cast(pl.Int64), c, agg=("count", _c(c)))
+    return _aggregate("count", lambda e: e.count().cast(pl.Int64), c)
 
 
 def count_distinct(c: Any, *cols: Any) -> Column:
@@ -341,13 +339,13 @@ approxCountDistinct = approx_count_distinct
 def first(c: Any, ignorenulls: bool = False) -> Column:
     if ignorenulls:
         return _fn(lambda e: e.drop_nulls().first(), c)
-    return _fn(lambda e: e.first(), c, agg=("first", _c(c)))
+    return _aggregate("first", lambda e: e.first(), c)
 
 
 def last(c: Any, ignorenulls: bool = False) -> Column:
     if ignorenulls:
         return _fn(lambda e: e.drop_nulls().last(), c)
-    return _fn(lambda e: e.last(), c, agg=("last", _c(c)))
+    return _aggregate("last", lambda e: e.last(), c)
 
 
 def collect_list(c: Any) -> Column:
@@ -1115,7 +1113,9 @@ map_keys = map_values = map_entries = create_map
 # --- window ranking (markers resolved by Window.apply, see window.py) ---------------
 
 class _WindowFunction(Column):
-    """A ranking/offset function that only makes sense with .over(window)."""
+    """A ranking/offset function that only makes sense with .over(window).
+    The column argument in `_wf_args` (lag, lead, nth_value) is an input,
+    resolved against the frame the window runs on."""
 
     def __init__(self, kind: str, args: tuple = ()):
         super().__init__(pl.lit(None))
@@ -1151,15 +1151,15 @@ def cume_dist() -> Column:
 
 
 def lag(c: Any, offset: int = 1, default: Any = None) -> Column:
-    return _WindowFunction("lag", (_c(c), offset, default))
+    return _WindowFunction("lag", (column_arg(c), offset, default))
 
 
 def lead(c: Any, offset: int = 1, default: Any = None) -> Column:
-    return _WindowFunction("lead", (_c(c), offset, default))
+    return _WindowFunction("lead", (column_arg(c), offset, default))
 
 
 def nth_value(c: Any, offset: int) -> Column:
-    return _WindowFunction("nth_value", (_c(c), offset))
+    return _WindowFunction("nth_value", (column_arg(c), offset))
 
 
 # --- UDFs -------------------------------------------------------------------------

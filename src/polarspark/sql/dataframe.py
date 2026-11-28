@@ -173,16 +173,14 @@ class DataFrame:
     ) -> tuple[pl.LazyFrame, list[pl.Expr], list[pl.Expr]]:
         """Resolve window and explode markers: (rewritten frame, named exprs,
         the other columns' expressions before naming)."""
-        from polarspark.sql.window import sort_for_window, window_expr
+        from polarspark.sql.window import window_column
 
         lf = self._plan
         exprs: list[pl.Expr] = []
         plain: list[pl.Expr] = []
         for c in cols:
             if c._window is not None:
-                spec = c._window[0]
-                lf = sort_for_window(lf, spec)
-                we = window_expr(c)
+                lf, we = window_column(lf, c, self)
                 name = we.meta.output_name()
                 lf = lf.with_columns(we)
                 exprs.append(pl.col(name))

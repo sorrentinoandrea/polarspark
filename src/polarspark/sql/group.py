@@ -7,7 +7,7 @@ from typing import Any
 import polars as pl
 
 from polarspark.errors import unsupported
-from polarspark.sql.column import Column
+from polarspark.sql.column import Column, resolve_input
 
 _DICT_AGGS = {
     "avg": "avg", "mean": "avg", "sum": "sum", "min": "min", "max": "max",
@@ -98,8 +98,9 @@ class PivotedData:
         if op_src is None:
             unsupported("pivot().agg with this expression",
                         "use a single F.sum/min/max/avg/count/first/last(col)")
-        op, src = op_src
+        op, source = op_src
         g = self._g
+        src = resolve_input(source, g._df)
         values = self._values
         if values is None:
             # Spark also scans to discover pivot values, then sorts them

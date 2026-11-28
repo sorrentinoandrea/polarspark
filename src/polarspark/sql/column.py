@@ -39,23 +39,6 @@ def _finalize(raw: Any) -> pl.Expr:
     raise TypeError(f"polarspark: cannot use {type(raw).__name__} as a column expression")
 
 
-def lit_expr(v: Any) -> pl.Expr:
-    """A literal or an existing Column -> pl.Expr. Strings are literals here
-    (Spark treats bare strings as literals in operator positions)."""
-    if isinstance(v, Column):
-        return v.expr
-    return pl.lit(v)
-
-
-def col_or_lit(v: Any) -> pl.Expr:
-    """Function-argument position: strings mean column names (Spark rule)."""
-    if isinstance(v, Column):
-        return v.expr
-    if isinstance(v, str):
-        return pl.col(v)
-    return pl.lit(v)
-
-
 def check_java_regex(pattern: str) -> str:
     """Reject Java-regex constructs the Rust engine can't run, loudly."""
     if re.search(r"\\[1-9]", pattern):
@@ -104,7 +87,7 @@ class Column:
     """
 
     def __init__(self, raw: Any, sort: tuple[bool, bool] | None = None,
-                 explode: str | None = None, agg: tuple[str, pl.Expr] | None = None,
+                 explode: str | None = None, agg: tuple[str, Any] | None = None,
                  sql: str | None = None, top: str | None = None, named: bool = False):
         self._raw = raw            # the finished expression; None for the other two kinds
         self._ref: _Ref | None = None
@@ -112,7 +95,8 @@ class Column:
         self._inputs: tuple = ()
         self._sort = sort          # (descending, nulls_last) from asc()/desc()
         self._explode = explode    # "explode" | "explode_outer" marker
-        self._agg = agg            # ("sum", source_expr) — lets windows rewrite to cum_*
+        # ("sum", source input): lets windows run it cumulatively and pivot filter it
+        self._agg = agg
         self._window = None        # (WindowSpec, inner Column), set by .over()
         self._alias_name: str | None = None
         self._sql = sql
@@ -465,12 +449,19 @@ def operand(v: Any) -> Any:
 
 def column_arg(v: Any) -> Any:
     """A function argument as an input: strings are column names (Spark's
-    rule for ColumnOrName), Columns stay deferred, anything else is a literal."""
+    rule for ColumnOrName), Columns stay deferred, anything else is a literal.
+    A Column that is no expression on its own raises now, as in computed_column."""
     if isinstance(v, Column):
+        v._require_expression()
         return v
     if isinstance(v, str):
         return ref_column(v)
     return pl.lit(v)
+
+
+def resolve_input(v: Any, frame: Any) -> pl.Expr:
+    """An input (see computed_column) as an expression on `frame`'s plan."""
+    return v._resolve(frame) if isinstance(v, Column) else v
 
 
 def _resolve_tree(root: Column, frame: Any) -> pl.Expr:
