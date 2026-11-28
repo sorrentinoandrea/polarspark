@@ -100,6 +100,24 @@ def test_create_dataframe_variants(ps):
     assert df.dtypes == [("a", "int"), ("b", "string")]
 
 
+def test_create_dataframe_from_polars_and_arrow(ps):
+    import polars as pl
+    import pyarrow as pa
+
+    columns = {"a": [1, 2], "b": ["x", None]}
+    for data in (pl.DataFrame(columns), pa.table(columns)):
+        df = ps.createDataFrame(data)
+        assert df.columns == ["a", "b"]
+        assert [tuple(r) for r in df.collect()] == [(1, "x"), (2, None)]
+
+
+def test_create_dataframe_from_pandas_matches_spark(check):
+    # no missing strings: PySpark 3.5 turns pandas 3's missing string into 'NaN'
+    import pandas as pd
+
+    check(lambda s, F, W: s.createDataFrame(pd.DataFrame({"a": [1, 2], "b": ["x", "y"]})))
+
+
 def test_activate_shadows_pyspark():
     """Run in a subprocess: activate() must make `import pyspark.sql` resolve
     to polarspark, and refuse after real pyspark is imported."""

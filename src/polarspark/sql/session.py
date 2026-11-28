@@ -84,11 +84,13 @@ class SparkSession:
 
     def createDataFrame(self, data: Any, schema: Any = None,
                         samplingRatio: Any = None, verifySchema: bool = True) -> DataFrame:
-        if hasattr(data, "__dataframe__") or _is_pandas(data):
-            lf = pl.from_pandas(data).lazy()
-            return DataFrame(lf, self)
+        # polars frames also implement __dataframe__, so test for them first
         if isinstance(data, pl.DataFrame):
             return DataFrame(data.lazy(), self)
+        if _is_pandas(data):
+            return DataFrame(pl.from_pandas(data).lazy(), self)
+        if hasattr(data, "__dataframe__"):  # pyarrow and other interchange-protocol frames
+            return DataFrame(pl.from_dataframe(data).lazy(), self)
 
         rows = list(data)
         names: list[str] | None = None
