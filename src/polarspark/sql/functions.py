@@ -25,7 +25,7 @@ import polars as pl
 
 from polarspark.errors import unsupported
 from polarspark.sql.column import (
-    Column, case_column, check_java_regex, col_or_lit, lit_expr, lit_sql, sql_of,
+    Column, case_column, check_java_regex, col_or_lit, lit_expr, lit_sql, ref_column, sql_of,
 )
 from polarspark.sql import types as T
 
@@ -40,7 +40,7 @@ def _c(v: Any) -> pl.Expr:
 def col(name: str) -> Column:
     if name == "*":
         return Column(pl.len().alias("*"))
-    return Column(pl.col(name), sql=name, named=True)
+    return ref_column(name)
 
 
 column = col
@@ -55,8 +55,7 @@ def lit(v: Any) -> Column:
 
 
 def when(condition: Column, value: Any) -> Column:
-    return case_column(pl.when(condition.expr).then(lit_expr(value)),
-                       [(condition._sql_text(), sql_of(value))])
+    return case_column([(condition, value)])
 
 
 def expr(sql: str) -> Column:
@@ -1109,8 +1108,7 @@ class _WindowFunction(Column):
         self._wf_kind = kind
         self._wf_args = args
 
-    @property
-    def expr(self) -> pl.Expr:  # type: ignore[override]
+    def _require_expression(self) -> None:
         raise TypeError(f"{self._wf_kind}() must be used with .over(Window...)")
 
 

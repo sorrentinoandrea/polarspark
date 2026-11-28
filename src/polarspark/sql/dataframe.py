@@ -7,10 +7,13 @@ frame-level rewrites (a sort, or a row-multiplying explode).
 Column identity (ADR 0001, ADR 0004): every output column has an id, kept
 while the column passes through an operation unchanged and replaced when an
 operation computes, aliases or renames it, following Spark's analyzer.
+Operations resolve the Columns they are given against the frame they run on
+(`Column._resolve(self)`, references through `_reference`).
 """
 
 from __future__ import annotations
 
+import functools
 import itertools
 from typing import Any, Iterable, NamedTuple
 
@@ -18,7 +21,7 @@ import polars as pl
 
 from polarspark.errors import AnalysisException, unsupported
 from polarspark.sql import types as T
-from polarspark.sql.column import Column
+from polarspark.sql.column import Column, _Ref, ref_column
 from polarspark.sql.group import GroupedData
 from polarspark.sql.types import Row
 
@@ -129,21 +132,52 @@ class DataFrame:
 
     # --- column resolution helpers -------------------------------------------
 
-    def _resolve(self, c: Any) -> Column:
+    def _to_column(self, c: Any) -> Column:
         if isinstance(c, Column):
             return c
         if isinstance(c, str):
             if c == "*":
                 return Column(pl.all())
-            return Column(pl.col(c), sql=c, named=True)
+            return ref_column(c)
         raise TypeError(f"expected Column or column name, got {type(c).__name__}")
 
-    def _apply_special(self, cols: list[Column]) -> tuple[pl.LazyFrame, list[pl.Expr]]:
-        """Resolve window and explode markers; return (rewritten frame, exprs)."""
+    def _bound(self, name: str) -> Column:
+        """df["x"], df.x: a reference to this frame's column `name` by its id,
+        or by plain name when there is no such column."""
+        for c in self._cols:
+            if c.name == name:
+                return ref_column(name, c.id)
+        return ref_column(name)
+
+    @functools.cached_property
+    def _by_id(self) -> dict[int, _Col]:
+        return {c.id: c for c in self._cols}
+
+    def _reference(self, ref: _Ref) -> pl.Expr:
+        """A column reference as an expression on this frame's plan.
+
+        A bound reference resolves by id to that column's display name (ADR
+        0004). A bound reference to a column this frame does not have, and a
+        plain name, resolve by name, as before references were resolved.
+        Stage 6 of ADR 0001 adds its rules here: qualifiers, case-insensitive
+        names, ambiguity errors and internal names.
+        """
+        if ref.id is not None:
+            col = self._by_id.get(ref.id)
+            if col is not None:
+                return pl.col(col.name)
+        return pl.col(ref.name)
+
+    def _apply_special(
+        self, cols: list[Column]
+    ) -> tuple[pl.LazyFrame, list[pl.Expr], list[pl.Expr]]:
+        """Resolve window and explode markers: (rewritten frame, named exprs,
+        the other columns' expressions before naming)."""
         from polarspark.sql.window import sort_for_window, window_expr
 
         lf = self._plan
         exprs: list[pl.Expr] = []
+        plain: list[pl.Expr] = []
         for c in cols:
             if c._window is not None:
                 spec = c._window[0]
@@ -153,7 +187,7 @@ class DataFrame:
                 lf = lf.with_columns(we)
                 exprs.append(pl.col(name))
             elif c._explode is not None:
-                e = c._named_expr()
+                e = c._named_expr(self)
                 name = e.meta.output_name()
                 lf = lf.with_columns(e)
                 if c._explode == "explode":
@@ -170,8 +204,10 @@ class DataFrame:
                 lf = lf.explode(name, empty_as_null=False)
                 exprs.append(pl.col(name))
             else:
-                exprs.append(c._named_expr())
-        return lf, exprs
+                e = c._resolve(self)
+                plain.append(e)
+                exprs.append(c._with_output_name(e))
+        return lf, exprs, plain
 
     # --- transformations --------------------------------------------------------
 
@@ -179,9 +215,7 @@ class DataFrame:
         flat: list[Any] = []
         for c in cols:
             flat.extend(c) if isinstance(c, (list, tuple)) else flat.append(c)
-        resolved = [self._resolve(c) for c in flat]
-        lf, exprs = self._apply_special(resolved)
-        plain = [c.expr for c in resolved if c._window is None and c._explode is None]
+        lf, exprs, plain = self._apply_special([self._to_column(c) for c in flat])
         return self._derive(
             lf.select(exprs), keep=self._selected_names(plain), names=_output_names(exprs)
         )
@@ -198,15 +232,15 @@ class DataFrame:
         names = self.columns if name in self.columns else self.columns + [name]
         if col._window is not None:
             aliased = col.alias(name)
-            lf, exprs = self._apply_special([aliased])
+            lf, exprs, _ = self._apply_special([aliased])
             src = exprs[0].meta.output_name()
             if src != name:
                 lf = lf.rename({src: name})
             return self._derive(lf, keep=others, names=names)
         if col._explode is not None:
-            lf, exprs = self._apply_special([col.alias(name)])
+            lf, _, _ = self._apply_special([col.alias(name)])
             return self._derive(lf, keep=others, names=names)
-        plan = self._plan.with_columns(col.expr.alias(name))
+        plan = self._plan.with_columns(col._resolve(self).alias(name))
         return self._derive(plan, keep=others, names=names)
 
     def withColumns(self, mapping: dict[str, Column]) -> "DataFrame":
@@ -271,12 +305,12 @@ class DataFrame:
         if isinstance(condition, str):
             from polarspark.sql import functions as F
             condition = F.expr(condition)
-        return self._same_columns(self._plan.filter(condition.expr))
+        return self._same_columns(self._plan.filter(condition._resolve(self)))
 
     where = filter
 
     def drop(self, *cols: Any) -> "DataFrame":
-        names = [c if isinstance(c, str) else c.expr.meta.output_name() for c in cols]
+        names = [c if isinstance(c, str) else c._resolve(self).meta.output_name() for c in cols]
         remaining = [n for n in self.columns if n not in names]
         plan = self._plan.drop(names, strict=False)
         return self._derive(plan, keep=remaining, names=remaining)
@@ -301,7 +335,7 @@ class DataFrame:
         for c in cols:
             flat.extend(c) if isinstance(c, (list, tuple)) else flat.append(c)
         for i, c in enumerate(flat):
-            col = self._resolve(c)
+            col = self._to_column(c)
             if col._sort is not None:
                 d, n = col._sort
             else:
@@ -310,7 +344,7 @@ class DataFrame:
                     asc = ascending[i] if isinstance(ascending, (list, tuple)) else ascending
                 # Spark defaults: asc -> nulls first, desc -> nulls last
                 d, n = (not asc), (not asc)
-            by.append(col.expr)
+            by.append(col._resolve(self))
             desc.append(d)
             nl.append(n)
         return self._same_columns(
@@ -424,7 +458,7 @@ class DataFrame:
         flat: list[Any] = []
         for c in cols:
             flat.extend(c) if isinstance(c, (list, tuple)) else flat.append(c)
-        return GroupedData(self, [self._resolve(c)._named_expr() for c in flat])
+        return GroupedData(self, [self._to_column(c)._named_expr(self) for c in flat])
 
     groupby = groupBy
 
@@ -432,7 +466,7 @@ class DataFrame:
         cols = list(exprs)
         if len(cols) == 1 and isinstance(cols[0], dict):
             return GroupedData(self, [pl.lit(1).alias("_g")]).agg(cols[0]).drop("_g")
-        aggs = [c._named_expr() for c in cols]
+        aggs = [c._named_expr(self) for c in cols]
         return self._derive(self._plan.select(aggs))
 
     def sample(self, withReplacement: bool | float | None = None,
@@ -625,12 +659,12 @@ class DataFrame:
         if name.startswith("_"):
             raise AttributeError(name)
         if name in self.columns:
-            return Column(pl.col(name), sql=name, named=True)
+            return self._bound(name)
         raise AttributeError(f"DataFrame has no attribute or column {name!r}")
 
     def __getitem__(self, item: Any) -> Column:
         if isinstance(item, str):
-            return Column(pl.col(item), sql=item, named=True)
+            return self._bound(item)
         raise TypeError(f"DataFrame[...] expects a column name, got {type(item).__name__}")
 
     def __repr__(self) -> str:

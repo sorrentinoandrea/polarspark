@@ -41,7 +41,7 @@ The mapping is natural because both engines are lazy:
 | PySpark | Polars | polarspark shim |
 |---|---|---|
 | `DataFrame` (lazy plan) | `pl.LazyFrame` | `DataFrame` wraps a `LazyFrame` |
-| `Column` (expression tree) | `pl.Expr` | `Column` wraps an `Expr` |
+| `Column` (expression tree) | `pl.Expr` | `Column` becomes an `Expr` when an operation resolves it against its frame (ADR 0001 stage 5) |
 | `F.*` functions | `pl.*` / expr methods | `functions.py` maps 1:1 where possible |
 | Actions (`collect`, `show`, `count`, `toPandas`, `write`) | `.collect()` | trigger materialization |
 | `SparkSession` | (none needed) | thin object holding config + catalog of temp views |
