@@ -4,7 +4,8 @@ Spark-fidelity shims worth knowing about:
 - sum/sumDistinct return NULL (not 0) when all inputs are null or the group is empty.
 - countDistinct excludes NULLs (polars n_unique counts them).
 - concat returns NULL if any argument is NULL; concat_ws skips NULLs.
-- substring/instr/locate/element_at are 1-based.
+- substring/instr/locate/position/element_at are 1-based; positions count characters,
+  not bytes (polars str.find returns a byte offset).
 - Java date-format patterns are translated to chrono; unknown tokens raise.
 - round() is HALF_UP like Spark, not banker's rounding.
 - Python UDFs run row-wise via map_elements: correct but slow — they emit a warning.
@@ -532,23 +533,36 @@ def substring(c: Any, pos: int, len: int) -> Column:  # noqa: A002
     return Column(_spark_substring(_c(c), pos, len))
 
 
-def instr(c: Any, substr: str) -> Column:
-    # 1-based; 0 when not found
-    found = _c(c).str.find(substr, literal=True)
-    return Column(
-        pl.when(_c(c).is_null()).then(pl.lit(None))
-        .otherwise((found + 1).fill_null(0)).cast(pl.Int32)
+def _string_locate(substr: pl.Expr, s: pl.Expr, start: pl.Expr) -> pl.Expr:
+    """Spark's StringLocate: the 1-based character position of `substr` in `s`,
+    searching from character `start`; 0 when absent or `start` < 1, and 0 when
+    `start` is NULL even if `s` is. An empty `substr` is found at 1 (not at
+    `start`), as in Spark."""
+    rest = s.str.slice((start - 1).clip(lower_bound=0))
+    # str.find gives a byte offset; count the characters before it instead
+    found = rest.str.find(substr, literal=True)
+    skipped = rest.cast(pl.Binary).bin.head(found).cast(pl.String).str.len_chars()
+    return (
+        pl.when(start.is_null()).then(pl.lit(0))
+        .when(substr.is_null() | s.is_null()).then(pl.lit(None))
+        .when(start < 1).then(pl.lit(0))
+        .when(substr.str.len_bytes() == 0).then(pl.lit(1))
+        .otherwise((start + skipped).fill_null(0))
+        .cast(pl.Int32)
     )
 
 
+def instr(c: Any, substr: str) -> Column:
+    return Column(_string_locate(lit_expr(substr), _c(c), pl.lit(1)))
+
+
 def locate(substr: str, c: Any, pos: int = 1) -> Column:
-    if pos != 1:
-        unsupported("locate with pos != 1")
-    return instr(c, substr)
+    return Column(_string_locate(lit_expr(substr), _c(c), lit_expr(pos)))
 
 
-def position(substr: str, c: Any) -> Column:
-    return instr(c, substr)
+def position(substr: Any, c: Any, start: Any = None) -> Column:
+    # unlike instr and locate, every argument is a column or a column name
+    return Column(_string_locate(_c(substr), _c(c), pl.lit(1) if start is None else _c(start)))
 
 
 def translate(c: Any, matching: str, replace: str) -> Column:
@@ -588,12 +602,16 @@ def contains(c: Any, inner: Any) -> Column:
     return Column(_c(c).str.contains(_c(inner) if isinstance(inner, Column) else pl.lit(inner), literal=True))
 
 
-def left(c: Any, n: int) -> Column:
-    return Column(_c(c).str.slice(0, n))
+# left and right: n is a column, a column name or an int; '' when n <= 0
+
+def left(c: Any, n: Any) -> Column:
+    count = _c(n)
+    return Column(pl.when(count.is_not_null())
+                  .then(_c(c).str.slice(0, count.clip(lower_bound=0))))
 
 
-def right(c: Any, n: int) -> Column:
-    return Column(_c(c).str.slice(-n) if n > 0 else pl.lit(""))
+def right(c: Any, n: Any) -> Column:
+    return Column(_c(c).str.tail(_c(n).clip(lower_bound=0)))
 
 
 def octet_length(c: Any) -> Column:
@@ -1244,7 +1262,7 @@ _CUSTOM: dict[str, Callable[[dict], str]] = {
     "log": lambda a: (f"ln({_args(a['arg1'])})" if a["arg2"] is None
                       else f"LOG({_args(a['arg1'], a['arg2'])})"),
     "regexp_replace": lambda a: f"regexp_replace({_args(*a.values())}, 1)",
-    "position": lambda a: f"position({_args(*a.values())}, 1)",
+    "position": lambda a: f"position({_args(a['substr'], a['c'], 1 if a['start'] is None else a['start'])})",
     "array_sort": lambda a: f"array_sort({_args(a['c'])}, {_ARRAY_SORT_LAMBDA})",
     "unix_timestamp": lambda a: (
         f"unix_timestamp({_args(a['c'] if a['c'] is not None else current_timestamp(), a['format'])})"

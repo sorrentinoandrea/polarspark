@@ -354,6 +354,52 @@ def test_string_functions(check):
     ))
 
 
+# Non-ASCII text (positions count characters, not bytes), empty substrings, NULLs,
+# lengths <= 0 and start positions before, inside and past the string.
+_SEARCH_ROWS = [
+    ("éab", "a", 2, 1), ("Abcd", "", 0, 3), (None, "a", 1, 1), ("xyz", None, -1, 0),
+    ("aXa", "a", 9, 2), ("aXa", "a", None, None), (None, None, 1, None), ("ééaé", "é", 2, -1),
+    ("abc", "", 2, 0), ("abc", "", 2, 9), ("abc", "a", 1, 9), ("", "", 1, 1), ("", "a", 1, 1),
+]
+
+
+def _search(spark):
+    return spark.createDataFrame(_SEARCH_ROWS, "s STRING, sub STRING, n INT, st INT")
+
+
+def test_left_right_take_columns(check):
+    check(lambda s, F, W: _search(s).select(
+        "s", "n",
+        F.left("s", "n").alias("l"),
+        F.right("s", "n").alias("r"),
+        F.left(F.col("s"), F.lit(2)).alias("l2"),
+        F.right("s", F.lit(2)).alias("r2"),
+    ))
+
+
+def test_position_takes_columns(check):
+    check(lambda s, F, W: _search(s).select(
+        "s", "sub", "st",
+        F.position("sub", "s").alias("p"),
+        F.position("sub", "s", "st").alias("ps"),
+        F.position(F.lit("é"), F.col("s"), F.lit(2)).alias("pl"),
+    ))
+
+
+def test_instr_locate_count_characters(check):
+    check(lambda s, F, W: _search(s).select(
+        "s",
+        F.instr("s", "a").alias("i"),
+        F.instr("s", "é").alias("ie"),
+        F.instr("s", "").alias("i0"),
+        F.locate("a", "s").alias("l"),
+        F.locate("a", "s", 2).alias("l2"),
+        F.locate("é", "s", 2).alias("le"),
+        F.locate("a", "s", 0).alias("l0"),
+        F.locate("", "s", 3).alias("lx"),
+    ))
+
+
 def test_regex(check):
     check(lambda s, F, W: _orders(s).select(
         F.regexp_replace("customer", "[aeiou]", "#").alias("rr"),

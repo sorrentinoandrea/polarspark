@@ -59,7 +59,7 @@ These run and return correct results; they just do nothing:
 - `posexplode`, `exceptAll`, `intersectAll`, `show(vertical=True)`
 - Hash/crypto functions: `md5`, `sha1`, `sha2`, `crc32`, `hash`, `xxhash64`;
   `soundex`, `levenshtein` (candidates for a small rust plugin)
-- `split` with a regex pattern or `limit` argument; `locate` with `pos != 1`;
+- `split` with a regex pattern or `limit` argument;
   multi-character pad in `lpad`/`rpad`
 - Date format tokens without a chrono equivalent: week-of-month `W/F`,
   era `G`, quarter `Q` in format strings, `w` (week-year), zone-id `V/O/x`
