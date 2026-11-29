@@ -44,12 +44,21 @@ def _fn(build: Callable[..., pl.Expr], *args: Any, **fields: Any) -> Column:
     return computed_column(build, *(column_arg(a) for a in args), **fields)
 
 
+def _agg_fn(build: Callable[..., pl.Expr], *args: Any) -> Column:
+    """The aggregate build(*args): `_fn` with each argument a value per row."""
+    return computed_column(build, *(_per_row_arg(a) for a in args))
+
+
 def _aggregate(op: str, build: Callable[[pl.Expr], pl.Expr], c: Any) -> Column:
     """The aggregate build(c), marked `agg=(op, source)` so that window.py
     can run it over an ordered window and group.py can pivot it. The source
     is the same input the aggregate resolves."""
-    source = computed_column(_per_row, column_arg(c))
+    source = _per_row_arg(c)
     return computed_column(build, source, agg=(op, source))
+
+
+def _per_row_arg(a: Any) -> Column:
+    return computed_column(_per_row, column_arg(a))
 
 
 def _per_row(e: pl.Expr) -> pl.Expr:
@@ -299,7 +308,7 @@ def sum_distinct(c: Any) -> Column:
     def build(x: pl.Expr) -> pl.Expr:
         e = x.drop_nulls().unique()
         return _null_if_empty(e.sum(), e)
-    return _fn(build, c)
+    return _agg_fn(build, c)
 
 
 sumDistinct = sum_distinct
@@ -336,15 +345,15 @@ def count_distinct(c: Any, *cols: Any) -> Column:
         def build(*es: pl.Expr) -> pl.Expr:
             keep = pl.all_horizontal([e.is_not_null() for e in es])
             return pl.struct(list(es)).filter(keep).n_unique().cast(pl.Int64)
-        return _fn(build, c, *cols)
-    return _fn(lambda e: e.drop_nulls().n_unique().cast(pl.Int64), c)
+        return _agg_fn(build, c, *cols)
+    return _agg_fn(lambda e: e.drop_nulls().n_unique().cast(pl.Int64), c)
 
 
 countDistinct = count_distinct
 
 
 def approx_count_distinct(c: Any, rsd: float | None = None) -> Column:
-    return _fn(lambda e: e.drop_nulls().approx_n_unique().cast(pl.Int64), c)
+    return _agg_fn(lambda e: e.drop_nulls().approx_n_unique().cast(pl.Int64), c)
 
 
 approxCountDistinct = approx_count_distinct
@@ -352,107 +361,107 @@ approxCountDistinct = approx_count_distinct
 
 def first(c: Any, ignorenulls: bool = False) -> Column:
     if ignorenulls:
-        return _fn(lambda e: e.drop_nulls().first(), c)
+        return _agg_fn(lambda e: e.drop_nulls().first(), c)
     return _aggregate("first", lambda e: e.first(), c)
 
 
 def last(c: Any, ignorenulls: bool = False) -> Column:
     if ignorenulls:
-        return _fn(lambda e: e.drop_nulls().last(), c)
+        return _agg_fn(lambda e: e.drop_nulls().last(), c)
     return _aggregate("last", lambda e: e.last(), c)
 
 
 def collect_list(c: Any) -> Column:
-    return _fn(lambda e: e.drop_nulls().implode(), c)
+    return _agg_fn(lambda e: e.drop_nulls().implode(), c)
 
 
 array_agg = collect_list
 
 
 def collect_set(c: Any) -> Column:
-    return _fn(lambda e: e.drop_nulls().unique().implode(), c)
+    return _agg_fn(lambda e: e.drop_nulls().unique().implode(), c)
 
 
 def stddev(c: Any) -> Column:
-    return _fn(lambda e: e.cast(pl.Float64).std(ddof=1), c)
+    return _agg_fn(lambda e: e.cast(pl.Float64).std(ddof=1), c)
 
 
 stddev_samp = std = stddev
 
 
 def stddev_pop(c: Any) -> Column:
-    return _fn(lambda e: e.cast(pl.Float64).std(ddof=0), c)
+    return _agg_fn(lambda e: e.cast(pl.Float64).std(ddof=0), c)
 
 
 def variance(c: Any) -> Column:
-    return _fn(lambda e: e.cast(pl.Float64).var(ddof=1), c)
+    return _agg_fn(lambda e: e.cast(pl.Float64).var(ddof=1), c)
 
 
 var_samp = variance
 
 
 def var_pop(c: Any) -> Column:
-    return _fn(lambda e: e.cast(pl.Float64).var(ddof=0), c)
+    return _agg_fn(lambda e: e.cast(pl.Float64).var(ddof=0), c)
 
 
 def skewness(c: Any) -> Column:
     # Spark uses the population (biased) formula
-    return _fn(lambda e: e.cast(pl.Float64).skew(bias=True), c)
+    return _agg_fn(lambda e: e.cast(pl.Float64).skew(bias=True), c)
 
 
 def kurtosis(c: Any) -> Column:
-    return _fn(lambda e: e.cast(pl.Float64).kurtosis(fisher=True, bias=True), c)
+    return _agg_fn(lambda e: e.cast(pl.Float64).kurtosis(fisher=True, bias=True), c)
 
 
 def corr(c1: Any, c2: Any) -> Column:
-    return _fn(lambda a, b: pl.corr(a.cast(pl.Float64), b.cast(pl.Float64)), c1, c2)
+    return _agg_fn(lambda a, b: pl.corr(a.cast(pl.Float64), b.cast(pl.Float64)), c1, c2)
 
 
 def covar_samp(c1: Any, c2: Any) -> Column:
-    return _fn(lambda a, b: pl.cov(a.cast(pl.Float64), b.cast(pl.Float64), ddof=1), c1, c2)
+    return _agg_fn(lambda a, b: pl.cov(a.cast(pl.Float64), b.cast(pl.Float64), ddof=1), c1, c2)
 
 
 def covar_pop(c1: Any, c2: Any) -> Column:
-    return _fn(lambda a, b: pl.cov(a.cast(pl.Float64), b.cast(pl.Float64), ddof=0), c1, c2)
+    return _agg_fn(lambda a, b: pl.cov(a.cast(pl.Float64), b.cast(pl.Float64), ddof=0), c1, c2)
 
 
 def median(c: Any) -> Column:
-    return _fn(lambda e: e.cast(pl.Float64).median(), c)
+    return _agg_fn(lambda e: e.cast(pl.Float64).median(), c)
 
 
 def percentile_approx(c: Any, percentage: float, accuracy: int = 10000) -> Column:
     # Approximate on both engines; values can differ within tolerance
-    return _fn(lambda e: e.cast(pl.Float64).quantile(percentage, interpolation="lower"), c)
+    return _agg_fn(lambda e: e.cast(pl.Float64).quantile(percentage, interpolation="lower"), c)
 
 
 def product(c: Any) -> Column:
-    return _fn(lambda e: e.product(), c)
+    return _agg_fn(lambda e: e.product(), c)
 
 
 def mode(c: Any) -> Column:
-    return _fn(lambda e: e.drop_nulls().mode().first(), c)
+    return _agg_fn(lambda e: e.drop_nulls().mode().first(), c)
 
 
 def any_value(c: Any, ignoreNulls: bool = False) -> Column:
-    return _fn(lambda e: e.drop_nulls().first() if ignoreNulls else e.first(), c)
+    return _agg_fn(lambda e: e.drop_nulls().first() if ignoreNulls else e.first(), c)
 
 
 def bool_and(c: Any) -> Column:
-    return _fn(lambda e: e.drop_nulls().all(), c)
+    return _agg_fn(lambda e: e.drop_nulls().all(), c)
 
 
 every = bool_and
 
 
 def bool_or(c: Any) -> Column:
-    return _fn(lambda e: e.drop_nulls().any(), c)
+    return _agg_fn(lambda e: e.drop_nulls().any(), c)
 
 
 some = bool_or
 
 
 def count_if(c: Any) -> Column:
-    return _fn(lambda e: e.filter(e).count().cast(pl.Int64), c)
+    return _agg_fn(lambda e: e.filter(e).count().cast(pl.Int64), c)
 
 
 # --- strings -----------------------------------------------------------------------

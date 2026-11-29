@@ -178,6 +178,11 @@ def _literal_and_expression_aggregates(F):
         F.count(F.lit(1)), F.count(F.lit(None)), F.sum(F.lit(1)), F.avg(F.lit(2.0)),
         F.max(F.lit(3) + 1), F.count(F.col("qty")), F.count(F.col("qty") + F.col("price")),
         F.count(F.when(F.col("price") > 2, 1)),
+        F.collect_list(F.lit(1)), F.collect_set(F.lit(1)), F.product(F.lit(2)),
+        F.count_if(F.lit(True)), F.stddev(F.lit(1.0)), F.variance(F.lit(2)),
+        F.stddev_pop(F.lit(1.0)), F.sum_distinct(F.lit(2)), F.count_distinct(F.lit(1), "qty"),
+        F.first(F.lit(1), True), F.median(F.lit(5)), F.mode(F.lit(4)), F.bool_and(F.lit(True)),
+        F.covar_pop(F.lit(3), "price"),
     ]
 
 
