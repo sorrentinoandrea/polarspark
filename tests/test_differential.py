@@ -190,6 +190,20 @@ def test_aggregates_of_literals_and_expressions(check):
     check(lambda s, F, W: _orders(s).agg(*_literal_and_expression_aggregates(F)))
 
 
+def test_statistics_that_divide_by_zero_are_null(check):
+    # Spark's x / 0 is NULL: a constant input (widget and gadget prices) or a
+    # group with fewer than two pairs gives NULL where polars gives NaN, or
+    # 0.0 for covar_samp. A NaN input still gives NaN.
+    def build(s, F, W):
+        nan = F.when(F.col("order_id") == 1, F.lit(float("nan"))).otherwise(F.col("price"))
+        return _orders(s).groupBy("product").agg(
+            F.skewness("price"), F.kurtosis("price"), F.corr("qty", "price"),
+            F.covar_samp("qty", "price"), F.skewness(F.lit(0.1)).alias("const"),
+            F.skewness(nan).alias("skew_nan"), F.corr("qty", nan).alias("corr_nan"),
+        )
+    check(build)
+
+
 def test_grouped_aggregates_of_literals_and_expressions(check):
     check(lambda s, F, W: _orders(s).groupBy("product").agg(
         *_literal_and_expression_aggregates(F)))

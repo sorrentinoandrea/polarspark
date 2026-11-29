@@ -404,21 +404,44 @@ def var_pop(c: Any) -> Column:
     return _agg_fn(lambda e: e.cast(pl.Float64).var(ddof=0), c)
 
 
+def _null_if_divided_by_zero(result: pl.Expr, *inputs: pl.Expr) -> pl.Expr:
+    """Spark's x / 0 is NULL, so a statistic that divides by a zero variance
+    (a constant input, a single row) is NULL; polars gives NaN. Only a NaN
+    from finite inputs is such a division: a NaN or infinite input still
+    gives NaN, as in Spark. (A variance == 0 test would miss constants such
+    as 0.1, whose polars variance is about 1e-34 but whose skew is NaN.)"""
+    finite = pl.all_horizontal([x.is_finite().all() for x in inputs])
+    return pl.when(result.is_nan() & finite).then(None).otherwise(result)
+
+
 def skewness(c: Any) -> Column:
     # Spark uses the population (biased) formula
-    return _agg_fn(lambda e: e.cast(pl.Float64).skew(bias=True), c)
+    def build(e: pl.Expr) -> pl.Expr:
+        x = e.cast(pl.Float64)
+        return _null_if_divided_by_zero(x.skew(bias=True), x)
+    return _agg_fn(build, c)
 
 
 def kurtosis(c: Any) -> Column:
-    return _agg_fn(lambda e: e.cast(pl.Float64).kurtosis(fisher=True, bias=True), c)
+    def build(e: pl.Expr) -> pl.Expr:
+        x = e.cast(pl.Float64)
+        return _null_if_divided_by_zero(x.kurtosis(fisher=True, bias=True), x)
+    return _agg_fn(build, c)
 
 
 def corr(c1: Any, c2: Any) -> Column:
-    return _agg_fn(lambda a, b: pl.corr(a.cast(pl.Float64), b.cast(pl.Float64)), c1, c2)
+    def build(a: pl.Expr, b: pl.Expr) -> pl.Expr:
+        x, y = a.cast(pl.Float64), b.cast(pl.Float64)
+        return _null_if_divided_by_zero(pl.corr(x, y), x, y)
+    return _agg_fn(build, c1, c2)
 
 
 def covar_samp(c1: Any, c2: Any) -> Column:
-    return _agg_fn(lambda a, b: pl.cov(a.cast(pl.Float64), b.cast(pl.Float64), ddof=1), c1, c2)
+    def build(a: pl.Expr, b: pl.Expr) -> pl.Expr:
+        # NULL below two pairs, as Spark (polars gives 0.0 for one in group_by)
+        pairs = (a.is_not_null() & b.is_not_null()).sum()
+        return pl.when(pairs > 1).then(pl.cov(a.cast(pl.Float64), b.cast(pl.Float64), ddof=1))
+    return _agg_fn(build, c1, c2)
 
 
 def covar_pop(c1: Any, c2: Any) -> Column:
