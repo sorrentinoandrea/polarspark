@@ -82,7 +82,8 @@ class Column:
       are resolved. Inputs are Columns, or polars expressions that need no
       resolution (literals);
     - a finished polars expression, `_raw`, with plain column names in it:
-      literals, and what code not yet moved to computed columns builds.
+      literals, results on no column (count("*")), F.expr (polars parses its
+      SQL) and `"*"` (every column).
 
     `_resolve(frame)` resolves every reference against `frame`, through
     `DataFrame._reference`. `.expr` is the fallback: every reference resolves

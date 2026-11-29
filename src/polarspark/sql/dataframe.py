@@ -456,14 +456,14 @@ class DataFrame:
         flat: list[Any] = []
         for c in cols:
             flat.extend(c) if isinstance(c, (list, tuple)) else flat.append(c)
-        return GroupedData(self, [self._to_column(c)._named_expr(self) for c in flat])
+        return GroupedData(self, flat)
 
     groupby = groupBy
 
     def agg(self, *exprs: Any) -> "DataFrame":
         cols = list(exprs)
         if len(cols) == 1 and isinstance(cols[0], dict):
-            return GroupedData(self, [pl.lit(1).alias("_g")]).agg(cols[0]).drop("_g")
+            return GroupedData(self, [Column(pl.lit(1).alias("_g"))]).agg(cols[0]).drop("_g")
         aggs = [c._named_expr(self) for c in cols]
         return self._derive(self._plan.select(aggs))
 

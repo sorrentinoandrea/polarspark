@@ -96,6 +96,43 @@ def test_window_inputs_resolve_against_the_frame(ps):
     assert pivot(v) == pivot("v")
 
 
+def test_bound_references_in_groups_after_a_join(check):
+    def build(s, F, W):
+        a = s.createDataFrame(
+            [(1, "a", 2.0), (2, "a", None), (3, "b", 4.0), (4, "a", 1.0), (5, "b", 3.0)],
+            "id INT, k STRING, v DOUBLE")
+        b = s.createDataFrame([(1, 10), (2, 30), (3, 20), (4, 20), (5, 10)], "id INT, w INT")
+        j = a.join(b, "id")
+        grouped = j.groupBy(a.k, b["w"])
+        by_k = (j.groupBy(a["k"]).agg(F.sum(a.v + b.w).alias("s"), F.max(b.w).alias("m"))
+                .join(j.groupBy(a.k).pivot("w", [10, 20]).agg(F.max(a.v)), "k"))
+        return (grouped.agg(F.count(a.v).alias("n"), F.avg(b.w).alias("aw"))
+                .join(grouped.count(), ["k", "w"])
+                .join(j.groupBy(b.w).max("v"), "w")
+                .join(by_k, "k"))
+    check(build)
+
+
+def test_group_inputs_resolve_against_the_frame(ps):
+    # Keys, aggregates, and the columns of sum()/avg()/... with no names bound
+    # by id only: resolving by plain name would look for "taken_as" and fail.
+    from polarspark.sql import functions as F
+
+    df = _df(ps)
+    i, k, v = (ref_column("taken_as", c.id) for c in df._cols)
+
+    def rows(out):  # groupBy row order is not fixed
+        return sorted(out.collect(), key=str)
+
+    def groups(i, k, v):
+        g = df.groupBy(k)
+        return [rows(g.agg(F.sum(v), F.max(i))), rows(g.count()), rows(g.avg()),
+                rows(g.pivot("id", [1, 2]).agg(F.sum(v))),
+                rows(df.groupBy(F.upper(k), v).agg({"id": "max"}))]
+
+    assert groups(i, k, v) == groups(F.col("id"), "k", "v")
+
+
 # --- trees ------------------------------------------------------------------------------------
 
 def test_function_arguments_resolve_against_the_frame(ps):

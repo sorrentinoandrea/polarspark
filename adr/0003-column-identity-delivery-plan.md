@@ -30,8 +30,8 @@ own, in this order:
 | 4 | 5a — `Column` class | The new deferred-resolution `Column`, with the fallback that resolves plain names as today | 0001 requires one review of this class before the mechanical migration | Done: `Column` and `DataFrame._reference`; `F.col` and `F.when` moved with it |
 | 5 | 5b — Migrate `functions.py` | Move `functions.py` onto the new `Column` | Largest module; suite green before the next one starts | Done: `_agg` sources and window-function arguments stay polars expressions until PRs 6 and 7; `F.expr` stays one by design |
 | 6 | 5b — Migrate `window.py` | Move `window.py` onto the new `Column` | One module per PR shows exactly where a break came from | Done: window keys, window-function arguments and `_agg` sources are Columns, resolved against the frame when select/withColumn applies the window; pivot resolves its `_agg` source against its frame too |
-| 7 | 5b — Migrate `group.py` | Move `group.py` onto the new `Column` | Same | Next |
-| 8+ | 6 — Features | One PR each: qualifiers, fresh IDs for self-joins, Column-condition joins, case-insensitive lookup | Each turns some stage-3 `xfail`s into passes; remove those markers in the same PR | Planned |
+| 7 | 5b — Migrate `group.py` | Move `group.py` onto the new `Column` | Same | Done: grouping keys are Columns, resolved against the frame by each operation (a key that is no expression on its own still raises at `groupBy()`); `agg()` resolves its Columns against the frame; `sum()`/`avg()`/`min()`/`max()` and `pivot()` build column references. Stage 5 is done |
+| 8+ | 6 — Features | One PR each: qualifiers, fresh IDs for self-joins, Column-condition joins, case-insensitive lookup | Each turns some stage-3 `xfail`s into passes; remove those markers in the same PR | Next |
 
 Rules for every PR:
 

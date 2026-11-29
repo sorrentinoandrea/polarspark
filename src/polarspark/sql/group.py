@@ -1,4 +1,11 @@
-"""GroupedData: groupBy/agg/pivot on polars group_by."""
+"""GroupedData: groupBy/agg/pivot on polars group_by.
+
+The grouping keys are Columns, like the aggregates passed to agg(). Each
+operation (agg, count, sum, pivot().agg, ...) resolves them against the
+grouped DataFrame when it runs, as select resolves its Columns. A key that is
+no expression on its own (a windowed column, a window function) still raises
+at groupBy().
+"""
 
 from __future__ import annotations
 
@@ -7,7 +14,7 @@ from typing import Any
 import polars as pl
 
 from polarspark.errors import unsupported
-from polarspark.sql.column import Column, resolve_input
+from polarspark.sql.column import Column, computed_column, ref_column, resolve_input
 
 _DICT_AGGS = {
     "avg": "avg", "mean": "avg", "sum": "sum", "min": "min", "max": "max",
@@ -18,21 +25,21 @@ _DICT_AGGS = {
 
 
 class GroupedData:
-    def __init__(self, df, keys: list[Any]):
+    def __init__(self, df, cols: list[Any]):
+        """`cols`: the groupBy arguments, Columns or column names."""
         self._df = df
-        self._keys = keys  # list of pl.Expr
-
-    def _grouped(self):
-        return self._df._plan.group_by(self._keys, maintain_order=False)
+        self._keys = [_key(df, c) for c in cols]
 
     def _result(self, aggs: list[pl.Expr]):
         from polarspark.sql.dataframe import _output_names
 
+        df = self._df
+        keys = [k._named_expr(df) for k in self._keys]
         # grouping keys that are bare columns keep their identity; aggregates are new
-        return self._df._derive(
-            self._grouped().agg(aggs),
-            keep=self._df._selected_names(self._keys),
-            names=_output_names(self._keys + aggs),
+        return df._derive(
+            df._plan.group_by(keys, maintain_order=False).agg(aggs),
+            keep=df._selected_names(keys),
+            names=_output_names(keys + aggs),
         )
 
     def agg(self, *exprs: Any) -> Any:
@@ -52,19 +59,23 @@ class GroupedData:
                 raise TypeError(f"agg() expects Columns, got {type(c).__name__}")
             if c._window is not None:
                 raise TypeError("window expressions are not allowed in agg()")
-            aggs.append(c._named_expr())
+            aggs.append(c._named_expr(self._df))
         return self._result(aggs)
 
     def count(self):
         return self._result([pl.len().cast(pl.Int64).alias("count")])
 
     def _simple(self, op: str, cols: tuple[str, ...]):
-        names = list(cols) if cols else [
-            n for n, dt in self._df._plan.collect_schema().items() if dt.is_numeric()
+        df = self._df
+        # named columns resolve by name; with none, every numeric column of the frame
+        sources = [ref_column(n) for n in cols] if cols else [
+            ref_column(c.name, c.id)
+            for c, dt in zip(df._cols, df._plan.collect_schema().dtypes()) if dt.is_numeric()
         ]
         fn = {"avg": pl.Expr.mean, "sum": pl.Expr.sum,
               "min": pl.Expr.min, "max": pl.Expr.max}[op]
-        aggs = [fn(pl.col(n)).alias(f"{op}({n})") for n in names]
+        aggs = [computed_column(fn, s, sql=f"{op}({s._sql_text()})")._named_expr(df)
+                for s in sources]
         return self._result(aggs)
 
     def avg(self, *cols: str):
@@ -85,6 +96,14 @@ class GroupedData:
         return PivotedData(self, pivot_col, values)
 
 
+def _key(df: Any, c: Any) -> Column:
+    """A groupBy argument as a key Column. One that is no expression on its
+    own raises now, at groupBy(), instead of when an operation resolves it."""
+    key = df._to_column(c)
+    key._require_expression()
+    return key
+
+
 class PivotedData:
     """groupBy(...).pivot(col).agg(single-agg), rewritten as one conditional
     aggregation per pivot value — stays lazy (when values are given) and keeps
@@ -100,17 +119,19 @@ class PivotedData:
                         "use a single F.sum/min/max/avg/count/first/last(col)")
         op, source = op_src
         g = self._g
-        src = resolve_input(source, g._df)
+        df = g._df
+        src = resolve_input(source, df)
+        pivot = ref_column(self._col)
         values = self._values
         if values is None:
             # Spark also scans to discover pivot values, then sorts them
             values = (
-                g._df._plan.select(pl.col(self._col).unique().drop_nulls())
+                df._plan.select(pivot._resolve(df).unique().drop_nulls())
                 .collect().to_series().sort().to_list()
             )
         aggs = []
         for v in values:
-            rows = pl.col(self._col) == v
+            rows = pivot._resolve(df) == v
             aggs.append(_pivot_agg(op, src.filter(rows), rows).alias(str(v)))
         return g._result(aggs)
 
