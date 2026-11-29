@@ -32,8 +32,8 @@ import polars as pl
 
 from polarspark.errors import unsupported
 from polarspark.sql.column import (
-    Column, case_column, check_java_regex, column_arg, computed_column, lit_sql, operand,
-    ref_column, sql_of,
+    Column, case_column, check_java_regex, column_arg, computed_column, lit_sql, null_literal,
+    operand, ref_column, sql_of,
 )
 from polarspark.sql import types as T
 
@@ -49,12 +49,20 @@ def _agg_fn(build: Callable[..., pl.Expr], *args: Any) -> Column:
     return computed_column(build, *(_per_row_arg(a) for a in args))
 
 
-def _aggregate(op: str, build: Callable[[pl.Expr], pl.Expr], c: Any) -> Column:
+def _aggregate(op: str, build: Callable[[pl.Expr], pl.Expr], c: Any,
+               coerce: Callable[[pl.Expr], pl.Expr] | None = None) -> Column:
     """The aggregate build(c), marked `agg=(op, source)` so that window.py
     can run it over an ordered window and group.py can pivot it. The source
-    is the same input the aggregate resolves."""
+    is the same input the aggregate resolves, after `coerce` if given."""
     source = _per_row_arg(c)
+    if coerce is not None:
+        source = computed_column(coerce, source)
     return computed_column(build, source, agg=(op, source))
+
+
+def _double_if_null(e: pl.Expr) -> pl.Expr:
+    """Spark reads a NULL literal that is summed or averaged as a double."""
+    return e.cast(pl.Float64) if null_literal(e) else e
 
 
 def _per_row_arg(a: Any) -> Column:
@@ -301,7 +309,7 @@ def _null_if_empty(agg: pl.Expr, source: pl.Expr) -> pl.Expr:
 
 
 def sum(c: Any) -> Column:  # noqa: A001
-    return _aggregate("sum", lambda e: _null_if_empty(e.sum(), e), c)
+    return _aggregate("sum", lambda e: _null_if_empty(e.sum(), e), c, coerce=_double_if_null)
 
 
 def sum_distinct(c: Any) -> Column:
@@ -315,7 +323,7 @@ sumDistinct = sum_distinct
 
 
 def avg(c: Any) -> Column:
-    return _aggregate("avg", lambda e: e.mean(), c)
+    return _aggregate("avg", lambda e: e.mean(), c, coerce=_double_if_null)
 
 
 mean = avg

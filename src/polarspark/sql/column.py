@@ -39,6 +39,17 @@ def _finalize(raw: Any) -> pl.Expr:
     raise TypeError(f"polarspark: cannot use {type(raw).__name__} as a column expression")
 
 
+def null_literal(e: pl.Expr) -> bool:
+    """Whether `e` refers to no column and is of polars' Null type, as
+    F.lit(None) is. Its type is known without a frame: it reads no column."""
+    if e.meta.root_names():
+        return False
+    try:
+        return pl.LazyFrame().select(e).collect_schema().dtypes()[0] == pl.Null
+    except Exception:  # noqa: BLE001  an expression that needs a frame is no literal
+        return False
+
+
 def check_java_regex(pattern: str) -> str:
     """Reject Java-regex constructs the Rust engine can't run, loudly."""
     if re.search(r"\\[1-9]", pattern):

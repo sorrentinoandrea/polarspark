@@ -32,7 +32,7 @@ from typing import Any, NamedTuple
 import polars as pl
 
 from polarspark.errors import unsupported
-from polarspark.sql.column import Column, column_arg, resolve_input, sql_of
+from polarspark.sql.column import Column, column_arg, null_literal, resolve_input, sql_of
 
 __all__ = ["Window", "WindowSpec"]
 
@@ -353,7 +353,16 @@ def _agg_window_expr(inner: Column, w: _Window, df: Any) -> pl.Expr:
     raise AssertionError("unreachable")
 
 
+def _null_extremum(op: str, src: pl.Expr) -> bool:
+    """min/max of F.lit(None): NULL for every row, of Spark's void type.
+    polars has no cum_min/rolling_min for its Null type. (sum and avg read
+    a NULL literal as a double: functions._double_if_null.)"""
+    return op in ("min", "max") and null_literal(src)
+
+
 def _running(op: str, src: pl.Expr) -> pl.Expr:
+    if _null_extremum(op, src):
+        return src
     # cum_* leave null at null positions; Spark's running aggregates skip nulls
     # (forward-fill) and are NULL only while no non-null value has been seen yet.
     seen = src.cum_count() > 0
@@ -380,6 +389,8 @@ def _running(op: str, src: pl.Expr) -> pl.Expr:
 
 
 def _rolling(op: str, src: pl.Expr, window: int) -> pl.Expr:
+    if _null_extremum(op, src):
+        return src
     if op == "sum":
         return src.rolling_sum(window, min_samples=1)
     if op == "min":

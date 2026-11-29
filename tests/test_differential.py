@@ -651,8 +651,32 @@ def test_window_aggregates_of_literals(check):
             F.sum(F.lit(1)).over(W.orderBy("product")).alias("s1"),
             F.sum(F.lit(2)).over(W.orderBy("order_id").rowsBetween(-1, 0)).alias("slide"),
             F.count(F.lit(1)).over(W.partitionBy("product")).alias("part"),
+            F.sum(F.lit(None)).over(running).alias("sum_null"),
+            F.avg(F.lit(None)).over(W.orderBy("order_id").rowsBetween(-1, 0)).alias("avg_null"),
+            F.min(F.lit(None)).over(running).alias("min_null"),
+            F.max(F.lit(None)).over(W.orderBy("order_id").rowsBetween(-2, 0)).alias("max_null"),
         )
     check(build)
+
+
+def test_null_literal_aggregate_types(ps, real_spark):
+    # Spark sums and averages a NULL literal as a double; min/max keep its void type
+    if real_spark is None:
+        pytest.skip("types are compared against Spark")
+    from polarspark.sql import Window as PW
+    from polarspark.sql import functions as PF
+    from pyspark.sql import Window as SW
+    from pyspark.sql import functions as SF
+
+    def types(s, F, W):
+        running = W.partitionBy("customer").orderBy("price")
+        return _orders(s).select(
+            F.sum(F.lit(None)).over(running), F.avg(F.lit(None)).over(running),
+            F.min(F.lit(None)).over(running),
+        ).dtypes + _orders(s).groupBy("product").agg(
+            F.sum(F.lit(None)), F.avg(F.lit(None)), F.max(F.lit(None))).dtypes
+
+    assert types(ps, PF, PW) == types(real_spark, SF, SW)
 
 
 # --- dates -----------------------------------------------------------------------------------------------------
