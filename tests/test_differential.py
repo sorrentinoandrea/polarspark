@@ -239,6 +239,18 @@ def test_agg_dict(check):
     check(lambda s, F, W: _orders(s).groupBy("customer").agg({"qty": "sum"}))
 
 
+@pytest.mark.parametrize("op", ["sum('qty')", "sum()", "avg('qty', 'price')", "mean('price')",
+                                "min()", "max('qty')"])
+def test_grouped_shorthand_aggregates(check, op):
+    # carol's qty is only NULL, so each aggregate of it is NULL (polars' sum is 0)
+    check(lambda s, F, W: eval(f"_orders(s).groupBy('customer').{op}"))  # noqa: S307
+
+
+def test_grouped_shorthand_with_a_numeric_key(check):
+    # with no names, every numeric column is aggregated, the grouping key too
+    check(lambda s, F, W: _orders(s).groupBy("qty").sum())
+
+
 # --- joins ----------------------------------------------------------------------------------
 
 CATS = [("widget", "toys"), ("gadget", "tools"), ("doohickey", "misc")]

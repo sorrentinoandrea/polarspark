@@ -14,7 +14,7 @@ from typing import Any
 import polars as pl
 
 from polarspark.errors import unsupported
-from polarspark.sql.column import Column, computed_column, ref_column, resolve_input
+from polarspark.sql.column import Column, ref_column, resolve_input
 
 _DICT_AGGS = {
     "avg": "avg", "mean": "avg", "sum": "sum", "min": "min", "max": "max",
@@ -66,17 +66,17 @@ class GroupedData:
         return self._result([pl.len().cast(pl.Int64).alias("count")])
 
     def _simple(self, op: str, cols: tuple[str, ...]):
+        """sum("x") and the like: F.sum("x") per column, as Spark's aggregates
+        (a sum of only NULLs is NULL)."""
+        from polarspark.sql import functions as F
+
         df = self._df
         # named columns resolve by name; with none, every numeric column of the frame
         sources = [ref_column(n) for n in cols] if cols else [
             ref_column(c.name, c.id)
             for c, dt in zip(df._cols, df._plan.collect_schema().dtypes()) if dt.is_numeric()
         ]
-        fn = {"avg": pl.Expr.mean, "sum": pl.Expr.sum,
-              "min": pl.Expr.min, "max": pl.Expr.max}[op]
-        aggs = [computed_column(fn, s, sql=f"{op}({s._sql_text()})")._named_expr(df)
-                for s in sources]
-        return self._result(aggs)
+        return self.agg(*[getattr(F, op)(s) for s in sources])
 
     def avg(self, *cols: str):
         return self._simple("avg", cols)
