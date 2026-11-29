@@ -251,6 +251,11 @@ def test_grouped_shorthand_with_a_numeric_key(check):
     check(lambda s, F, W: _orders(s).groupBy("qty").sum())
 
 
+@pytest.mark.parametrize("op", ["sum", "avg", "mean", "min", "max"])
+def test_grouped_shorthand_takes_numeric_columns_only(spec_raises, op):
+    spec_raises(lambda s, F, W: getattr(_orders(s).groupBy("customer"), op)("qty", "product"))
+
+
 # --- joins ----------------------------------------------------------------------------------
 
 CATS = [("widget", "toys"), ("gadget", "tools"), ("doohickey", "misc")]

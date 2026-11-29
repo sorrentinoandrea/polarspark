@@ -13,7 +13,7 @@ from typing import Any
 
 import polars as pl
 
-from polarspark.errors import unsupported
+from polarspark.errors import AnalysisException, unsupported
 from polarspark.sql.column import Column, ref_column, resolve_input
 
 _DICT_AGGS = {
@@ -67,14 +67,23 @@ class GroupedData:
 
     def _simple(self, op: str, cols: tuple[str, ...]):
         """sum("x") and the like: F.sum("x") per column, as Spark's aggregates
-        (a sum of only NULLs is NULL)."""
+        (a sum of only NULLs is NULL). Spark takes numeric columns only."""
         from polarspark.sql import functions as F
 
         df = self._df
+        schema = df._plan.collect_schema()
+        for n in cols:
+            if not isinstance(n, str):
+                raise TypeError(f"{op}() takes column names, got {type(n).__name__}")
+            # a missing column fails when the plan runs, as everywhere else
+            if n in schema and not schema[n].is_numeric():
+                raise AnalysisException(
+                    f'"{n}" is not a numeric column. '
+                    "Aggregation function can only be applied on a numeric column.")
         # named columns resolve by name; with none, every numeric column of the frame
         sources = [ref_column(n) for n in cols] if cols else [
             ref_column(c.name, c.id)
-            for c, dt in zip(df._cols, df._plan.collect_schema().dtypes()) if dt.is_numeric()
+            for c, dt in zip(df._cols, schema.dtypes()) if dt.is_numeric()
         ]
         return self.agg(*[getattr(F, op)(s) for s in sources])
 
