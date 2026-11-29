@@ -784,6 +784,14 @@ def test_pivot(check):
           .pivot("product", ["widget", "gadget"]).agg(F.sum("qty")))
 
 
+@pytest.mark.parametrize("agg", ["count('qty')", "count('*')", "count(F.lit(1))", "count(F.col('qty') + 1)"])
+def test_pivot_count(check, agg):
+    # a cell with no rows is NULL (bob has no gadget, "none" matches nothing);
+    # a cell whose values are all NULL counts 0 (carol's gadget qty)
+    check(lambda s, F, W: _orders(s).groupBy("customer")
+          .pivot("product", ["widget", "gadget", "none"]).agg(eval("F." + agg)))  # noqa: S307
+
+
 def test_with_column_renamed(check):
     check(lambda s, F, W: _orders(s).withColumnRenamed("qty", "quantity")
           .withColumnRenamed("missing", "x").select("order_id", "quantity"))

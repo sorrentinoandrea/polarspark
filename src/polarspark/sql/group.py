@@ -110,12 +110,14 @@ class PivotedData:
             )
         aggs = []
         for v in values:
-            cell = src.filter(pl.col(self._col) == v)
-            aggs.append(_pivot_agg(op, cell).alias(str(v)))
+            rows = pl.col(self._col) == v
+            aggs.append(_pivot_agg(op, src.filter(rows), rows).alias(str(v)))
         return g._result(aggs)
 
 
-def _pivot_agg(op: str, cell: pl.Expr) -> pl.Expr:
+def _pivot_agg(op: str, cell: pl.Expr, rows: pl.Expr) -> pl.Expr:
+    """The aggregate of one pivot cell: `cell` is the source filtered to the
+    cell's `rows`. A cell with no rows is NULL, as in Spark, for count too."""
     if op == "sum":
         return pl.when(cell.count() > 0).then(cell.sum()).otherwise(pl.lit(None))
     if op == "avg":
@@ -125,7 +127,7 @@ def _pivot_agg(op: str, cell: pl.Expr) -> pl.Expr:
     if op == "max":
         return cell.max()
     if op == "count":
-        return cell.count().cast(pl.Int64)
+        return pl.when(rows.any()).then(cell.count().cast(pl.Int64))
     if op == "first":
         return cell.first()
     if op == "last":
