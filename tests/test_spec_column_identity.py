@@ -7,97 +7,16 @@ stage makes one pass, the run fails until that stage removes the marker.
 Unmarked cases already pass and must keep passing through the refactor.
 
 Without Spark these tests skip: polarspark alone cannot say what is correct.
+`spec` and `spec_raises` are in conftest.py.
 """
 
 import pytest
 
-from polarspark.errors import AnalysisException as PolarsparkAnalysisException
-from polarspark.testing import assert_same_result, rows_of
-
 
 def gap(reason: str):
-    # raises=Exception: pytest.fail() (a broken Spark side, see below) is not an
+    # raises=Exception: pytest.fail() (a broken Spark side: spec in conftest.py) is not an
     # Exception, so it fails the test instead of counting as the expected failure.
     return pytest.mark.xfail(strict=True, raises=Exception, reason=reason)
-
-
-def _describe(e: Exception) -> str:
-    lines = str(e).strip().splitlines()
-    return f"{type(e).__name__}: {lines[0] if lines else ''}"
-
-
-def _engines(ps, real_spark):
-    if real_spark is None:
-        pytest.skip("spec tests need real Spark for the expected result")
-    from pyspark.sql import Window as SW
-    from pyspark.sql import functions as SF
-
-    from polarspark.sql import Window as PW
-    from polarspark.sql import functions as PF
-
-    return (real_spark, SF, SW), (ps, PF, PW)
-
-
-@pytest.fixture()
-def spec(ps, real_spark):
-    """spec(build, ordered=False): polarspark must return what Spark returns."""
-
-    def _spec(build, ordered: bool = False):
-        spark_side, polars_side = _engines(ps, real_spark)
-        try:
-            expected = build(*spark_side)
-            rows_of(expected)
-        except Exception as e:
-            pytest.fail(f"Spark side failed, so there is no expected result: {_describe(e)}")
-        assert_same_result(build(*polars_side), expected, ordered=ordered)
-
-    return _spec
-
-
-@pytest.fixture()
-def spec_raises(ps, real_spark):
-    """spec_raises(build, then=None): Spark raises AnalysisException, so must we.
-
-    With `then`, build(...) must succeed on Spark and then(frame, F) must raise;
-    without it, build(...) itself must raise. Raising at collect() also counts.
-    """
-    from pyspark.errors import AnalysisException as SparkAnalysisException
-
-    def _collect(frame):
-        if frame is not None:
-            frame.collect()
-
-    def _step_under_test(build, then, engine):
-        # With `then`, the build runs here and must succeed: only the returned
-        # step may raise. Otherwise the whole pipeline is the step.
-        session, F, W = engine
-        if then is None:
-            return lambda: _collect(build(session, F, W))
-        frame = build(session, F, W)
-        return lambda: _collect(then(frame, F))
-
-    def _spec_raises(build, then=None):
-        spark_side, polars_side = _engines(ps, real_spark)
-        try:
-            spark_step = _step_under_test(build, then, spark_side)
-        except Exception as e:
-            pytest.fail(f"Spark side failed before the step under test: {_describe(e)}")
-        try:
-            spark_step()
-        except SparkAnalysisException:
-            pass
-        except Exception as e:
-            pytest.fail(f"Spark raised {_describe(e)}, not AnalysisException")
-        else:
-            pytest.fail("Spark did not raise, so this spec is wrong")
-        polars_step = _step_under_test(build, then, polars_side)
-        try:
-            polars_step()
-        except PolarsparkAnalysisException:
-            return
-        raise AssertionError("polarspark did not raise AnalysisException")
-
-    return _spec_raises
 
 
 def _a(s):
