@@ -164,27 +164,33 @@ def _key(df: Any, c: Any) -> Column:
 
 
 class PivotedData:
-    """groupBy(...).pivot(col).agg(single-agg), rewritten as one conditional
-    aggregation per pivot value — stays lazy (when values are given) and keeps
-    Spark's NULL-for-empty-cell semantics, which polars' own pivot does not."""
+    """groupBy(...).pivot(col).agg(aggregates), rewritten as one conditional
+    aggregation per pivot value and aggregate — stays lazy (when values are
+    given) and keeps Spark's NULL-for-empty-cell semantics, which polars' own
+    pivot does not."""
 
     def __init__(self, grouped: GroupedData, pivot_col: str, values: list | None):
         self._g, self._col, self._values = grouped, pivot_col, values
 
-    def agg(self, expr: Column) -> Any:
-        if expr._window is not None:
-            # the windowed column keeps its aggregate's marker: it must not pass
-            raise AnalysisException(
-                f"Aggregate expression required for pivot, but '{expr._sql_text()}' "
-                "did not appear in any aggregate function.")
-        op_src = expr._agg
-        if op_src is None:
-            unsupported("pivot().agg with this expression",
-                        "use a single F.sum/min/max/avg/count/first/last(col)")
-        op, source = op_src
+    def agg(self, *exprs: Column) -> Any:
+        if not exprs:
+            raise TypeError("agg() expects at least one Column")
+        for expr in exprs:
+            if not isinstance(expr, Column):
+                raise TypeError(f"agg() expects Columns, got {type(expr).__name__}")
+            if expr._window is not None:
+                # the windowed column keeps its aggregate's marker: it must not pass
+                raise AnalysisException(
+                    f"Aggregate expression required for pivot, but '{expr._sql_text()}' "
+                    "did not appear in any aggregate function.")
+            if expr._agg is None:
+                unsupported("pivot().agg with this expression",
+                            "use F.sum/min/max/avg/count/first/last(col)")
         g = self._g
         df = g._df
-        src = resolve_input(source, df)
+        # (op, source, name) per aggregate; Spark names a cell value_name
+        # when there are several aggregates, after the value alone otherwise
+        cells = [(e._agg[0], resolve_input(e._agg[1], df), e._output_name()) for e in exprs]
         pivot = ref_column(self._col)
         values = self._values
         if values is None:
@@ -198,7 +204,9 @@ class PivotedData:
         for v in values:
             column = pivot._resolve(df)
             rows = column.is_null() if v is None else column == v
-            aggs.append(_pivot_agg(op, src.filter(rows), rows).alias(_pivot_name(v)))
+            for op, src, name in cells:
+                label = _pivot_name(v) if len(cells) == 1 else f"{_pivot_name(v)}_{name}"
+                aggs.append(_pivot_agg(op, src.filter(rows), rows).alias(label))
         return g._result(aggs)
 
 

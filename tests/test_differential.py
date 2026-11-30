@@ -886,6 +886,17 @@ def test_pivot_values_are_named_as_spark_casts_them(check, col, values):
     check(build)
 
 
+def test_pivot_several_aggregates(check):
+    # one column per value and aggregate, named value_aggregate (an alias names
+    # the aggregate); with one aggregate the value alone, even when aliased
+    check(lambda s, F, W: _orders(s).groupBy("customer").pivot("product", ["widget", "gadget"])
+          .agg(F.sum("qty"), F.max("price").alias("m"), F.count("*")))
+    check(lambda s, F, W: _orders(s).groupBy("customer").pivot("product")
+          .agg(F.avg("qty").alias("a"), F.first("order_id")))
+    check(lambda s, F, W: _orders(s).groupBy("customer").pivot("product", ["widget"])
+          .agg(F.sum("qty").alias("s")))
+
+
 def test_pivot_of_a_window_raises(spec_raises):
     spec_raises(lambda s, F, W: _orders(s).groupBy("customer").pivot("product", ["widget"])
                 .agg(F.sum("qty").over(W.orderBy("order_id"))))
