@@ -46,7 +46,7 @@ def _fn(build: Callable[..., pl.Expr], *args: Any, **fields: Any) -> Column:
 
 def _agg_fn(build: Callable[..., pl.Expr], *args: Any) -> Column:
     """The aggregate build(*args): `_fn` with each argument a value per row."""
-    return computed_column(build, *(_per_row_arg(a) for a in args))
+    return computed_column(build, *(_per_row_arg(a) for a in args), aggregates=True)
 
 
 def _aggregate(op: str, build: Callable[[pl.Expr], pl.Expr], c: Any,
@@ -57,7 +57,7 @@ def _aggregate(op: str, build: Callable[[pl.Expr], pl.Expr], c: Any,
     source = _per_row_arg(c)
     if coerce is not None:
         source = computed_column(coerce, source)
-    return computed_column(build, source, agg=(op, source))
+    return computed_column(build, source, agg=(op, source), aggregates=True)
 
 
 def _double_if_null(e: pl.Expr) -> pl.Expr:
@@ -344,7 +344,7 @@ def _is_star(c: Any) -> bool:
 
 def count(c: Any) -> Column:
     if _is_star(c):
-        return Column(pl.len().cast(pl.Int64), agg=("count", _per_row(pl.lit(1))))
+        return Column(pl.len().cast(pl.Int64), agg=("count", _per_row(pl.lit(1))), aggregates=True)
     return _aggregate("count", lambda e: e.count().cast(pl.Int64), c)
 
 

@@ -22,7 +22,7 @@ import polars as pl
 from polarspark.errors import AnalysisException, unsupported
 from polarspark.sql import types as T
 from polarspark.sql.column import Column, _Ref, ref_column
-from polarspark.sql.group import GroupedData
+from polarspark.sql.group import GroupedData, check_aggregated
 from polarspark.sql.types import Row
 
 _JOIN_HOW = {
@@ -465,6 +465,7 @@ class DataFrame:
         if len(cols) == 1 and isinstance(cols[0], dict):
             return GroupedData(self, [Column(pl.lit(1).alias("_g"))]).agg(cols[0]).drop("_g")
         aggs = [c._named_expr(self) for c in cols]
+        check_aggregated(cols, [], self)
         return self._derive(self._plan.select(aggs))
 
     def sample(self, withReplacement: bool | float | None = None,

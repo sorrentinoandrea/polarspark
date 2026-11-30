@@ -251,6 +251,26 @@ def test_grouped_shorthand_with_a_numeric_key(check):
     check(lambda s, F, W: _orders(s).groupBy("qty").sum())
 
 
+@pytest.mark.parametrize("agg", [
+    "F.col('price')", "(F.col('price') + 1).alias('x')", "F.sum('qty') + F.col('price')",
+    "F.udf(lambda x: x, 'double')('price')",
+])
+@pytest.mark.parametrize("grouped", [True, False])
+def test_agg_requires_aggregates_or_keys(spec_raises, agg, grouped):
+    # polars would collect the column's values into a list per group (or keep
+    # every row when there is no groupBy); Spark refuses
+    def build(s, F, W):
+        df = _orders(s)
+        return (df.groupBy("customer") if grouped else df).agg(eval(agg))  # noqa: S307
+    spec_raises(build)
+
+
+def test_agg_of_literals_and_aggregates(check):
+    check(lambda s, F, W: _orders(s).groupBy("customer").agg(
+        F.lit(1), (F.sum("qty") * 2).alias("s2"), (F.max("qty") + F.min("price")).alias("m")))
+    check(lambda s, F, W: _orders(s).agg(F.lit(1), F.sum("qty")))
+
+
 @pytest.mark.parametrize("op", ["sum", "avg", "mean", "min", "max"])
 def test_grouped_shorthand_takes_numeric_columns_only(spec_raises, op):
     spec_raises(lambda s, F, W: getattr(_orders(s).groupBy("customer"), op)("qty", "product"))

@@ -100,7 +100,8 @@ class Column:
 
     def __init__(self, raw: Any, sort: tuple[bool, bool] | None = None,
                  explode: str | None = None, agg: tuple[str, Any] | None = None,
-                 sql: str | None = None, top: str | None = None, named: bool = False):
+                 sql: str | None = None, top: str | None = None, named: bool = False,
+                 aggregates: bool = False):
         self._raw = raw            # the finished expression; None for the other two kinds
         self._ref: _Ref | None = None
         self._build: Callable[..., pl.Expr] | None = None
@@ -109,6 +110,9 @@ class Column:
         self._explode = explode    # "explode" | "explode_outer" marker
         # ("sum", source input): lets windows run it cumulatively and pivot filter it
         self._agg = agg
+        # an aggregate function (F.sum, F.collect_list, ...): one value per group
+        # from its inputs' rows; agg() requires other references to be keys
+        self._aggregates = aggregates
         self._window = None        # (WindowSpec, inner Column), set by .over()
         self._alias_name: str | None = None
         self._sql = sql

@@ -60,6 +60,7 @@ class GroupedData:
             if c._window is not None:
                 raise TypeError("window expressions are not allowed in agg()")
             aggs.append(c._named_expr(self._df))
+        check_aggregated(cols, self._keys, self._df)
         return self._result(aggs)
 
     def count(self):
@@ -103,6 +104,46 @@ class GroupedData:
 
     def pivot(self, pivot_col: str, values: list | None = None) -> "PivotedData":
         return PivotedData(self, pivot_col, values)
+
+
+def check_aggregated(cols: list[Column], keys: list[Column], df: Any) -> None:
+    """Spark's rule for aggregations: outside aggregate functions, a column
+    may only be used as (part of) a grouping key. Raise AnalysisException
+    otherwise, as Spark does; with no keys every reference must be aggregated.
+
+    A finished polars expression (F.expr) is not checked: it has no Column
+    tree to look into.
+    """
+    resolved_keys = [k._resolve(df).meta.undo_aliases() for k in keys]
+    computed_keys = [e for e in resolved_keys if not e.meta.is_column()]
+
+    def is_key(node: Column) -> bool:
+        e = node._resolve(df).meta.undo_aliases()
+        return any(e.meta.eq(k) for k in resolved_keys)
+
+    seen: set[int] = set()
+    stack = list(cols)
+    while stack:
+        node = stack.pop()
+        if id(node) in seen or node._aggregates:
+            continue
+        seen.add(id(node))
+        if node._ref is not None:
+            if not is_key(node):
+                raise _missing_aggregation(node._ref.name, grouped=bool(keys))
+        # a computed column that is a grouping key expression, such as i + 1
+        elif node._build is not None and not (computed_keys and is_key(node)):
+            stack.extend(i for i in node._inputs if isinstance(i, Column))
+
+
+def _missing_aggregation(name: str, grouped: bool) -> AnalysisException:
+    if not grouped:
+        return AnalysisException(
+            "[MISSING_GROUP_BY] The query does not include a GROUP BY clause. Add GROUP BY "
+            f'or turn it into the window functions using OVER clauses (column "{name}").')
+    return AnalysisException(
+        f'[MISSING_AGGREGATION] The non-aggregating expression "{name}" is based on columns '
+        "which are not participating in the GROUP BY clause.")
 
 
 def _key(df: Any, c: Any) -> Column:
