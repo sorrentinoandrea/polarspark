@@ -9,12 +9,13 @@ at groupBy().
 
 from __future__ import annotations
 
+import datetime as _dt
 from typing import Any
 
 import polars as pl
 
 from polarspark.errors import AnalysisException, unsupported
-from polarspark.sql.column import Column, ref_column, resolve_input
+from polarspark.sql.column import Column, lit_sql, ref_column, resolve_input
 
 _DICT_AGGS = {
     "avg": "avg", "mean": "avg", "sum": "sum", "min": "min", "max": "max",
@@ -187,16 +188,30 @@ class PivotedData:
         pivot = ref_column(self._col)
         values = self._values
         if values is None:
-            # Spark also scans to discover pivot values, then sorts them
+            # Spark also scans to discover pivot values, then sorts them,
+            # NULL (a pivot value too) first
             values = (
-                df._plan.select(pivot._resolve(df).unique().drop_nulls())
+                df._plan.select(pivot._resolve(df).unique())
                 .collect().to_series().sort().to_list()
             )
         aggs = []
         for v in values:
-            rows = pivot._resolve(df) == v
-            aggs.append(_pivot_agg(op, src.filter(rows), rows).alias(str(v)))
+            column = pivot._resolve(df)
+            rows = column.is_null() if v is None else column == v
+            aggs.append(_pivot_agg(op, src.filter(rows), rows).alias(_pivot_name(v)))
         return g._result(aggs)
+
+
+def _pivot_name(v: Any) -> str:
+    """A pivot value as Spark names its column: the value cast to a string."""
+    if v is None:
+        return "null"
+    if isinstance(v, (bool, float)):
+        return lit_sql(v)  # true/false; Java's double text, as 1.0E10
+    if isinstance(v, _dt.datetime):
+        text = v.strftime("%Y-%m-%d %H:%M:%S")
+        return (text + f".{v.microsecond:06d}".rstrip("0")) if v.microsecond else text
+    return str(v)
 
 
 def _pivot_agg(op: str, cell: pl.Expr, rows: pl.Expr) -> pl.Expr:

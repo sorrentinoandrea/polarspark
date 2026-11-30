@@ -2,6 +2,8 @@
 compares results. Without a JVM the polars side still executes, then the
 test is skipped."""
 
+import datetime as _dt
+
 import pytest
 
 ORDERS = [
@@ -861,6 +863,27 @@ def test_pivot_count(check, agg):
     # a cell whose values are all NULL counts 0 (carol's gadget qty)
     check(lambda s, F, W: _orders(s).groupBy("customer")
           .pivot("product", ["widget", "gadget", "none"]).agg(eval("F." + agg)))  # noqa: S307
+
+
+PIVOT_VALUES = [
+    (1, "a", True, "x", 1e10, _dt.datetime(2024, 1, 2, 3, 4, 5, 120000), _dt.date(2024, 1, 2)),
+    (2, "a", False, None, 0.5, _dt.datetime(2024, 1, 2), _dt.date(2024, 3, 1)),
+    (3, "b", None, "y", 0.5, _dt.datetime(2024, 1, 2), None),
+]
+
+
+@pytest.mark.parametrize("col", ["b", "p", "f", "t", "d"])
+@pytest.mark.parametrize("values", [None, "listed"])
+def test_pivot_values_are_named_as_spark_casts_them(check, col, values):
+    # each value's column is the value cast to a string (true, 1.0E10, the
+    # timestamp's text); NULL is a pivot value too, named null, sorted first
+    def build(s, F, W):
+        df = s.createDataFrame(PIVOT_VALUES, "id INT, k STRING, b BOOLEAN, p STRING, f DOUBLE, "
+                               "t TIMESTAMP, d DATE")
+        listed = sorted((r[0] for r in df.select(col).distinct().collect()),
+                        key=lambda v: (v is not None, v), reverse=True)
+        return df.groupBy("k").pivot(col, listed if values else None).agg(F.sum("id"))
+    check(build)
 
 
 def test_pivot_of_a_window_raises(spec_raises):
