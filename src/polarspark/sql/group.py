@@ -171,6 +171,11 @@ class PivotedData:
         self._g, self._col, self._values = grouped, pivot_col, values
 
     def agg(self, expr: Column) -> Any:
+        if expr._window is not None:
+            # the windowed column keeps its aggregate's marker: it must not pass
+            raise AnalysisException(
+                f"Aggregate expression required for pivot, but '{expr._sql_text()}' "
+                "did not appear in any aggregate function.")
         op_src = expr._agg
         if op_src is None:
             unsupported("pivot().agg with this expression",

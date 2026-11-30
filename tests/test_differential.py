@@ -863,6 +863,11 @@ def test_pivot_count(check, agg):
           .pivot("product", ["widget", "gadget", "none"]).agg(eval("F." + agg)))  # noqa: S307
 
 
+def test_pivot_of_a_window_raises(spec_raises):
+    spec_raises(lambda s, F, W: _orders(s).groupBy("customer").pivot("product", ["widget"])
+                .agg(F.sum("qty").over(W.orderBy("order_id"))))
+
+
 def test_with_column_renamed(check):
     check(lambda s, F, W: _orders(s).withColumnRenamed("qty", "quantity")
           .withColumnRenamed("missing", "x").select("order_id", "quantity"))
