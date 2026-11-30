@@ -271,6 +271,16 @@ def test_agg_of_literals_and_aggregates(check):
     check(lambda s, F, W: _orders(s).agg(F.lit(1), F.sum("qty")))
 
 
+def test_agg_of_key_expressions(check):
+    # outside aggregates, a key, a key expression or a key under an alias is
+    # one value per group (polars would give each group's values as a list)
+    check(lambda s, F, W: _orders(s).groupBy("customer", F.col("qty") % 2).agg(
+        F.upper("customer"), ((F.col("qty") % 2) * 10).alias("m"),
+        F.concat("customer", F.max("price").cast("string")).alias("c")))
+    check(lambda s, F, W: _orders(s).groupBy(F.col("order_id").alias("o"))
+          .agg((F.col("order_id") * 2).alias("o2")))
+
+
 @pytest.mark.parametrize("op", ["sum", "avg", "mean", "min", "max"])
 def test_grouped_shorthand_takes_numeric_columns_only(spec_raises, op):
     spec_raises(lambda s, F, W: getattr(_orders(s).groupBy("customer"), op)("qty", "product"))

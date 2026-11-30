@@ -465,7 +465,8 @@ class DataFrame:
         if len(cols) == 1 and isinstance(cols[0], dict):
             return GroupedData(self, [Column(pl.lit(1).alias("_g"))]).agg(cols[0]).drop("_g")
         aggs = [c._named_expr(self) for c in cols]
-        check_aggregated(cols, [], self)
+        for c in cols:
+            check_aggregated(c, [], self)  # with no keys, it raises or uses none
         return self._derive(self._plan.select(aggs))
 
     def sample(self, withReplacement: bool | float | None = None,

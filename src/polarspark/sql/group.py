@@ -59,8 +59,10 @@ class GroupedData:
                 raise TypeError(f"agg() expects Columns, got {type(c).__name__}")
             if c._window is not None:
                 raise TypeError("window expressions are not allowed in agg()")
-            aggs.append(c._named_expr(self._df))
-        check_aggregated(cols, self._keys, self._df)
+            e = c._named_expr(self._df)
+            # polars gives a key expression's values per group as a list; they
+            # are all the same value, Spark's result
+            aggs.append(e.first() if check_aggregated(c, self._keys, self._df) else e)
         return self._result(aggs)
 
     def count(self):
@@ -106,10 +108,11 @@ class GroupedData:
         return PivotedData(self, pivot_col, values)
 
 
-def check_aggregated(cols: list[Column], keys: list[Column], df: Any) -> None:
+def check_aggregated(col: Column, keys: list[Column], df: Any) -> bool:
     """Spark's rule for aggregations: outside aggregate functions, a column
     may only be used as (part of) a grouping key. Raise AnalysisException
     otherwise, as Spark does; with no keys every reference must be aggregated.
+    Return whether `col` uses a key outside aggregates.
 
     A finished polars expression (F.expr) is not checked: it has no Column
     tree to look into.
@@ -121,8 +124,9 @@ def check_aggregated(cols: list[Column], keys: list[Column], df: Any) -> None:
         e = node._resolve(df).meta.undo_aliases()
         return any(e.meta.eq(k) for k in resolved_keys)
 
+    uses_keys = False
     seen: set[int] = set()
-    stack = list(cols)
+    stack = [col]
     while stack:
         node = stack.pop()
         if id(node) in seen or node._aggregates:
@@ -131,9 +135,13 @@ def check_aggregated(cols: list[Column], keys: list[Column], df: Any) -> None:
         if node._ref is not None:
             if not is_key(node):
                 raise _missing_aggregation(node._ref.name, grouped=bool(keys))
+            uses_keys = True
         # a computed column that is a grouping key expression, such as i + 1
-        elif node._build is not None and not (computed_keys and is_key(node)):
+        elif computed_keys and node._build is not None and is_key(node):
+            uses_keys = True
+        elif node._build is not None:
             stack.extend(i for i in node._inputs if isinstance(i, Column))
+    return uses_keys
 
 
 def _missing_aggregation(name: str, grouped: bool) -> AnalysisException:
