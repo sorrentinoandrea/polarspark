@@ -1177,6 +1177,8 @@ class _WindowFunction(Column):
         self._wf_args = args
 
     def _require_expression(self) -> None:
+        if self._window is not None:  # used with .over(), but not in select/withColumn
+            super()._require_expression()
         raise TypeError(f"{self._wf_kind}() must be used with .over(Window...)")
 
 

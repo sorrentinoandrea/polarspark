@@ -204,3 +204,9 @@ def test_columns_without_an_expression_raise_when_used(ps):
         F.lag(F.row_number())
     with pytest.raises(TypeError, match="Columns or column names"):
         Window.orderBy(1)
+    # a window function with .over() is a windowed column like any other
+    ranked = F.rank().over(Window.orderBy("id"))
+    with pytest.raises(TypeError, match="windowed column"):
+        _df(ps).groupBy(ranked)
+    with pytest.raises(TypeError, match="windowed column"):
+        F.sum(ranked)
