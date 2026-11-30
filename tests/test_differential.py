@@ -241,6 +241,31 @@ def test_agg_dict(check):
     check(lambda s, F, W: _orders(s).groupBy("customer").agg({"qty": "sum"}))
 
 
+_DICT_FUNCTION_COLUMN = {
+    **dict.fromkeys(["sum", "avg", "average", "mean", "min", "MAX", "count", "size", "stddev",
+                     "std", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop",
+                     "skewness", "kurtosis", "median", "approx_count_distinct"], "qty"),
+    # order-dependent results: a column with one value per product
+    **dict.fromkeys(["first", "last", "collect_list", "array_agg", "collect_set",
+                     "any_value", "mode"], "product"),
+    **dict.fromkeys(["bool_and", "every", "bool_or", "some", "count_if"], "big"),
+}
+
+
+@pytest.mark.parametrize("fn", sorted(_DICT_FUNCTION_COLUMN))
+def test_agg_dict_functions(check, fn):
+    # Spark's names: mean is avg, std is stddev, size is count; others as called
+    check(lambda s, F, W: _orders(s).withColumn("big", F.col("qty") > 1)
+          .groupBy("product").agg({_DICT_FUNCTION_COLUMN[fn]: fn}))
+
+
+def test_agg_dict_counts_rows(check):
+    # (one entry per dict: Spark orders several by a Java HashMap, polarspark
+    # keeps the dict's order)
+    check(lambda s, F, W: _orders(s).groupBy("product").agg({"*": "count"}))
+    check(lambda s, F, W: _orders(s).agg({"*": "COUNT"}))
+
+
 @pytest.mark.parametrize("op", ["sum('qty')", "sum()", "avg('qty', 'price')", "mean('price')",
                                 "min()", "max('qty')"])
 def test_grouped_shorthand_aggregates(check, op):

@@ -40,6 +40,7 @@ These run and return correct results; they just do nothing:
 | Column reference taken from an unrelated frame (`a.select(b["x"])`) | **silently** resolves by name in `a` | `AnalysisException` (missing attribute), unless `b` was derived from `a`. Spec: `tests/test_spec_column_identity.py` §2 |
 | `percentile_approx` / `approx_count_distinct` | different approximation algorithms; values agree only approximately | — |
 | `spark.sql()` dialect | polars' SQL engine (PostgreSQL-flavored); most simple SELECT/GROUP BY/JOIN work, Spark-specific syntax (`LATERAL VIEW`, hints, `DISTRIBUTE BY`) does not | — |
+| `agg({...})` with several entries | output columns in the dict's order | ordered by a Java hash map of the entries (PySpark passes the dict to the JVM as a map). Pass Columns, `agg(F.sum("x"), F.max("y"))`, for a fixed order on both |
 | Names of unaliased `F.expr()` / `selectExpr()` expressions | polars' SQL naming: `selectExpr("i * 2")` is named `i` | Spark prints the parsed SQL: `(i * 2)`. Alias them (`"i * 2 AS j"`). Every other unaliased expression is named as Spark names it (`tests/test_default_names.py`) |
 | Float formatting in `show()`/casts to string | minor formatting differences | — |
 | Timestamps in `collect()` | naive datetimes holding **session-timezone** wall time | naive datetimes in the **driver OS** timezone — identical whenever driver TZ == session TZ (run drivers in UTC) |

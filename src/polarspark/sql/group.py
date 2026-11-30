@@ -17,11 +17,21 @@ import polars as pl
 from polarspark.errors import AnalysisException, unsupported
 from polarspark.sql.column import Column, lit_sql, ref_column, resolve_input
 
+# agg({column: function}): the function names Spark accepts that polarspark
+# has, lowercased, and the aggregate each one calls. Spark maps a few names
+# itself (RelationalGroupedDataset.strToExpr); any other one is the SQL
+# function of that name. The result is named function(column) after the
+# function called, as Spark names it.
 _DICT_AGGS = {
-    "avg": "avg", "mean": "avg", "sum": "sum", "min": "min", "max": "max",
-    "count": "count", "first": "first", "last": "last",
-    "collect_list": "collect_list", "collect_set": "collect_set",
-    "stddev": "stddev", "variance": "variance",
+    "avg": "avg", "average": "avg", "mean": "avg",
+    "stddev": "stddev", "std": "stddev",
+    "count": "count", "size": "count",
+    "array_agg": "collect_list",
+    **{fn: fn for fn in (
+        "sum", "min", "max", "first", "last", "collect_list", "collect_set",
+        "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop", "skewness",
+        "kurtosis", "median", "mode", "any_value", "bool_and", "every",
+        "bool_or", "some", "count_if", "approx_count_distinct")},
 }
 
 
@@ -44,14 +54,8 @@ class GroupedData:
         )
 
     def agg(self, *exprs: Any) -> Any:
-        from polarspark.sql import functions as F
-
         if len(exprs) == 1 and isinstance(exprs[0], dict):
-            cols = [
-                getattr(F, _DICT_AGGS[fn])(c).alias(f"{_DICT_AGGS[fn]}({c})")
-                for c, fn in exprs[0].items()
-                if fn in _DICT_AGGS or unsupported(f"agg dict function {fn!r}")
-            ]
+            cols = [_dict_agg(c, fn) for c, fn in exprs[0].items()]
         else:
             cols = list(exprs)
         aggs = []
@@ -107,6 +111,18 @@ class GroupedData:
 
     def pivot(self, pivot_col: str, values: list | None = None) -> "PivotedData":
         return PivotedData(self, pivot_col, values)
+
+
+def _dict_agg(name: str, fn: str) -> Column:
+    """agg({name: fn}) for one column: Spark's aggregate, named as Spark names it."""
+    from polarspark.sql import functions as F
+
+    call = _DICT_AGGS.get(fn.lower())
+    if call is None:
+        unsupported(f"agg dict function {fn!r}")
+    if call == "count" and name == "*":
+        return F.count("*")  # Spark counts rows: count(1)
+    return getattr(F, call)(name).alias(f"{call}({name})")
 
 
 def check_aggregated(col: Column, keys: list[Column], df: Any) -> bool:
