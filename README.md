@@ -73,3 +73,8 @@ The dev container ships Java 17, so a local run compares against real Spark. CI 
 
 Status: pre-release. See [DESIGN.md](DESIGN.md) for architecture and
 [UNSUPPORTED.md](UNSUPPORTED.md) for the compatibility contract.
+
+## License
+
+[0BSD](LICENSE) (Zero-Clause BSD): use, copy, modify and distribute it for any
+purpose, with or without fee. No attribution required.
